@@ -93,10 +93,11 @@ def uninstall(store, apply):
     """Detach agent instructions and unchanged installed guides, retaining work."""
     cfg = store.load_config()
     marker = load_json(store.directory / "operating.json", {})
-    docs = (store.root / cfg["operating"]["docs_root"]).resolve()
+    docs = (store.root / cfg.get("operating", {}).get("docs_root", "docs/agent-workflow")).resolve()
     docs.relative_to(store.root)
     changes = []
-    for name in ("AGENTS.md", "CLAUDE.md"):
+    instructions = ("AGENTS.md", "CLAUDE.md") if cfg.get("operating", {}).get("managed_agent_instructions", True) else ()
+    for name in instructions:
         path = store.root / name
         if not path.is_file() or path.is_symlink():
             continue

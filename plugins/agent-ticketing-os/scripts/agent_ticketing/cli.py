@@ -282,7 +282,7 @@ def cmd_next(args: argparse.Namespace) -> None:
     by_id = {ticket["id"]: ticket for ticket in tickets}
     candidates = _selection(store, tickets, by_id, store.load_config(), args)["ranked"]
     if not candidates:
-        output(args, None, "No actionable ready tickets. Triage the inbox or backlog first.")
+        output(args, None, "No actionable local tickets. Check the configured tracker or local queue.")
         return
     ticket = by_id[candidates[0]["id"]]
     relative = str(ticket["_path"].relative_to(store.root))
@@ -467,7 +467,10 @@ def _session_context_text(packet: dict[str, Any]) -> str:
     for key in ("trackers", "sprint", "omitted"):
         if packet.get(key):
             lines.append(f"{key.replace('_', ' ').title()}: {_json_text(packet[key])}")
-    if any(t["status"] == "in_progress" for t in active):
+    primary = [name.title() for name, cfg in packet.get("trackers", {}).items() if cfg["mode"] == "external-primary"]
+    if primary:
+        lines.append("Next action: check live planning and status in " + ", ".join(primary) + ".")
+    elif any(t["status"] == "in_progress" for t in active):
         lines.append("Next action: resume the active ticket; use context <id> for its working packet.")
     elif any(t["status"] == "review" for t in active):
         lines.append("Next action: review submitted work.")
@@ -817,7 +820,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     tickets = store.load_tickets()
     errors = _dependency_errors(tickets)
     by_id = {t["id"]: t for t in tickets}
-    for file, expected in view_contents(store, config, tickets).items():
+    needs_views = store.needs_views(config, tickets)
+    views = view_contents(store, config, tickets) if needs_views else {}
+    for file, expected in views.items():
         if file.is_symlink() or not file.is_file() or file.read_text(encoding="utf-8") != expected:
             errors.append(f"{file.relative_to(store.root)} missing or stale. Run doctor --repair.")
     sprint = load_json(_sprint_path(store), {})
@@ -848,7 +853,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         summary(ticket, str(ticket["_path"].relative_to(store.root)))
         for ticket in sorted(tickets, key=lambda item: item["id"])
     ]
-    if not store.registry_path.is_file() or registry.get("tickets") != expected_registry:
+    if needs_views and (not store.registry_path.is_file() or registry.get("tickets") != expected_registry):
         errors.append("REGISTRY.json is stale; run render")
     data = {"schema_version": config.get("schema_version"), "tickets": len(tickets), "errors": errors, "warnings": warnings}
     if args.repair and args.dry_run:

@@ -33,6 +33,10 @@ Unknown newer schemas must be refused rather than guessed at.
 - Dependencies must point to existing tickets and must not form cycles.
 - An actionable dependency is satisfied only when the dependency ticket is `done`.
 
+## Tracker-only repositories
+
+Set `operating.managed_agent_instructions` to `false` when the repository owns its agent instructions. Install and uninstall leave both instruction files untouched. An enabled external-primary project without local tickets, an active sprint, a registry or a view manifest can stay board-free. The first local ticket or sprint starts normal view generation.
+
 ## Local build extensions
 
 Ticket files can carry scope paths, rollback, external UUIDs, tracker observations, per-check evidence and a handoff checkpoint. The older 0.4.0 engine may drop these keys. Do not alternate writers during the trial.

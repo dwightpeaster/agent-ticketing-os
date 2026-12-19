@@ -327,6 +327,14 @@ class TicketStore:
         ticket["_signature"] = index.signature(path.stat())
         return changed
 
+    def needs_views(self, config, tickets):
+        """Preserve tracker-only repositories that have opted out of local boards."""
+        external = any(t.get("enabled") and t.get("mode") == "external-primary"
+                       for t in config.get("trackers", {}).values())
+        return bool(tickets or not external or self.registry_path.exists()
+                    or (self.directory / "views.json").exists()
+                    or (self.directory / "sprints/current.json").exists())
+
     def render_all(self) -> dict[str, int]:
         from .render import render_views
 
@@ -336,6 +344,8 @@ class TicketStore:
         if int(config.get("schema_version", 1)) != SCHEMA_VERSION:
             raise StoreError("Upgrade legacy tickets with install before editing")
         tickets = self.load_tickets()
+        if not self.needs_views(config, tickets):
+            return {}
         changed = render_views(self, config, tickets)
         registry = {
             "schema_version": SCHEMA_VERSION,

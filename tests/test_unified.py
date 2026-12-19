@@ -86,6 +86,28 @@ class Unified(unittest.TestCase):
         self.ctl("sprint", "start", "--name", "Trial", "--goal", "Checkout", "--tickets", "PAY-42")
         self.assertEqual(self.data("sprint", "status")["tickets"], [row["id"]])
 
+    def test_external_primary_upgrade_preserves_instructions_and_missing_boards(self):
+        self.d.mkdir()
+        config = {"schema_version": 2, "system_version": "0.4.0", "project": {"name": "Example"},
+                  "operating": {"managed_agent_instructions": False, "profile": "compact"},
+                  "ticketing": {}, "workflow": {"policy": "standard"},
+                  "trackers": {"linear": {"enabled": True, "mode": "external-primary"}}}
+        (self.d / "config.json").write_text(json.dumps(config))
+        custom = "<!-- agent-ticketing-os:start -->\nLinear only\n<!-- agent-ticketing-os:end -->"
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            (self.root / name).write_text(custom)
+        self.ctl("install")
+        self.ctl("doctor", "--repair")
+        self.assertIn("status in Linear", self.ctl("context"))
+        self.assertFalse((self.d / "REGISTRY.json").exists())
+        self.assertFalse((self.d / "BOARD.md").exists())
+        self.assertEqual(self.data("install", "--dry-run")["changes"], [])
+        self.ready()
+        self.assertTrue((self.d / "BOARD.md").exists())
+        self.ctl("uninstall", "--apply")
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertEqual((self.root / name).read_text(), custom)
+
     def test_preflight_ownership_and_detach(self):
         user = self.root / "tickets.md"
         user.write_text("My planning notes")

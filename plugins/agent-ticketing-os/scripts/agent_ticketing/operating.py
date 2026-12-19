@@ -170,6 +170,10 @@ def install_operating_docs(store: Any, profile: str = "compact") -> dict[str, An
     )
     for name in ("AGENTS.md", "CLAUDE.md"):
         path = store.root / name
+        if not config.get("operating", {}).get("managed_agent_instructions", True):
+            if path.exists():
+                report["preserved"].append(name)
+            continue
         if path.is_symlink():
             raise OperatingError(f"Refusing symbolic-link agent instructions: {path}")
         existed = path.exists()
