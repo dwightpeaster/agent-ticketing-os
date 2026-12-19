@@ -8,7 +8,7 @@
     {
       "name": "agent-ticketing-os",
       "source": "./plugins/agent-ticketing-os",
-      "description": "Local-first tickets, concise agent workflows, sprints, and optional tracker guidance.",
+      "description": "Local Markdown tickets, Linear reconciliation, validation and handoffs.",
       "version": "0.4.0",
       "displayName": "Agent Ticketing OS",
       "repository": "https://github.com/dwightpeaster/agent-ticketing-os",

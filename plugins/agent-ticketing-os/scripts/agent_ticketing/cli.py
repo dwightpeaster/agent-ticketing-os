@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
+import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import SCHEMA_VERSION, SYSTEM_VERSION
+from . import SYSTEM_VERSION, coordination, evidence, handoff, tracker
 from .constants import (
     CLOSED_STATUSES,
     DISPLAY_STATUS,
@@ -20,6 +21,8 @@ from .constants import (
     TRANSITIONS,
     TYPES,
 )
+from .graph import dependency_errors as _dependency_errors
+from .graph import unresolved as _unresolved_dependencies
 from .model import closure_problems, readiness_problems, summary
 from .operating import OperatingError, install_operating_docs, install_ticket_templates
 from .store import StoreError, TicketStore
@@ -63,6 +66,12 @@ def _override_allowed(args: argparse.Namespace) -> bool:
 
 def cmd_install(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    if args.dry_run:
+        from .installation import preview
+
+        data = preview(store, args)
+        output(args, data, "Preview\n" + "\n".join(data["changes"]))
+        return
     with store.lock():
         created = not store.config_path.exists()
         migration: dict[str, Any] | None = None
@@ -77,7 +86,28 @@ def cmd_install(args: argparse.Namespace) -> None:
                     config["workflow"]["policy"] = requested_policy
                     config["updated"] = now()
                     write_json(store.config_path, config)
-        docs = install_operating_docs(store, args.operating)
+        if not created and not (store.directory / "views.json").exists():
+            store.repair = True  # adopt legacy views with content-addressed backups
+        ignore = store.directory / ".gitignore"
+        if ignore.is_symlink():
+            raise StoreError("Refusing symbolic-link .tickets/.gitignore")
+        lines = ignore.read_text().splitlines() if ignore.exists() else []
+        additions = ["agent-ticketing-local/", ".lock", ".*.tmp", "backups/"]
+        if args.local_views:
+            additions += [
+                "BOARD.md",
+                "BACKLOG.md",
+                "CHANGELOG.md",
+                "views.json",
+                "REGISTRY.json",
+                "reports/current-sprint.md",
+            ]
+        missing = [line for line in additions if line not in lines]
+        if missing:
+            atomic_write(ignore, "\n".join(lines + missing) + "\n")
+        docs = install_operating_docs(
+            store, args.operating or store.load_config().get("operating", {}).get("profile", "compact")
+        )
         changed = store.render_all()
         policy = _policy(store.load_config())
     data = {
@@ -126,6 +156,8 @@ def _ticket_fields(args: argparse.Namespace) -> dict[str, Any]:
         "notes": args.notes,
         "validation": args.validation,
         "handoff": args.handoff,
+        "files": csv_items(args.files),
+        "rollback": args.rollback,
     }
 
 
@@ -144,6 +176,8 @@ def cmd_show(args: argparse.Namespace) -> None:
     if args.json:
         data = dict(ticket)
         data.pop("_path", None)
+        data.pop("_hash", None)
+        data.pop("_signature", None)
         data["file"] = relative
         print(_json_text(data))
     else:
@@ -156,8 +190,25 @@ def _sort_key(ticket: dict[str, Any]) -> tuple[int, str]:
 
 def cmd_list(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    store.advisory = True
     tickets = store.load_tickets()
-    for key in ("status", "type", "area"):
+    if not args.archived:
+        tickets = [t for t in tickets if not t.get("archived")]
+    if args.search:
+        tickets = [
+            t
+            for t in tickets
+            if args.search.casefold()
+            in " ".join(
+                [t["id"], t["title"], *t["body"].values(), *t["activity"], *t["external_ids"].values()]
+            ).casefold()
+        ]
+    if args.label:
+        tickets = [t for t in tickets if args.label in t["labels"]]
+    if args.sprint:
+        members = set(load_json(_sprint_path(store), {}).get("tickets", []))
+        tickets = [t for t in tickets if t["id"] in members]
+    for key in ("status", "type", "area", "owner", "risk", "priority"):
         value = getattr(args, key)
         if value:
             tickets = [ticket for ticket in tickets if ticket.get(key) == value]
@@ -170,37 +221,70 @@ def cmd_list(args: argparse.Namespace) -> None:
         print(f"{ticket['id']}\t{ticket['status']}\t{ticket['priority']}\t{ticket['type']}\t{ticket['area']}\t{ticket['title']}")
 
 
-def _unresolved_dependencies(ticket: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[str]:
-    return [
-        dependency
-        for dependency in ticket.get("depends_on", [])
-        if dependency not in by_id or by_id[dependency].get("status") != "done"
-    ]
-
-
-def _actionable_candidates(
-    tickets: list[dict[str, Any]],
-    by_id: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    return sorted(
-        [
-            ticket
-            for ticket in tickets
-            if ticket.get("status") == "ready" and not _unresolved_dependencies(ticket, by_id)
-        ],
-        key=_sort_key,
-    )
+def _selection(store, tickets, by_id, config, args):
+    sprint = load_json(_sprint_path(store), {})
+    members = set(sprint.get("tickets", []))
+    claims = coordination.claims(store.root)
+    reserved = {path: key for key, entry in claims.items() for path in entry.get("files", [])}
+    errors = _dependency_errors(tickets)
+    parallel = getattr(args, "parallel", None)
+    ranked, excluded = [], {}
+    for ticket in tickets:
+        key = ticket["id"]
+        if ticket["status"] != "ready" or (args.sprint and key not in members):
+            continue
+        blocked = _unresolved_dependencies(ticket, by_id)
+        gaps = readiness_problems(ticket)
+        if parallel is not None or _policy(config) == "guarded":
+            blocked.extend(gaps)
+        if parallel is not None and not ticket.get("files"):
+            blocked.append("scope missing")
+        claim = claims.get(key)
+        if claim and (parallel is not None or claim["worktree"] != str(store.root) or args.agent != claim["agent"]):
+            blocked.append("claimed by " + claim["agent"])
+        if args.agent and ticket["owner"] not in ("agent", args.agent):
+            blocked.append("assigned to " + ticket["owner"])
+        for path in ticket.get("files", []):
+            if path in reserved and reserved[path] != key:
+                blocked.append("overlap with " + reserved[path])
+        if blocked:
+            excluded[key] = blocked
+        elif not errors:
+            unblocks = [k for k in ticket["blocks"] if by_id[k]["status"] == "ready"
+                        and _unresolved_dependencies(by_id[k], by_id) == [key]]
+            ranked.append({"id": key, "title": ticket["title"], "priority": ticket["priority"],
+                           "sprint": key in members, "unblocks": unblocks, "gaps": gaps})
+    ranked.sort(key=lambda r: (bool(r["gaps"]), not r["sprint"], r["priority"], -len(r["unblocks"]), r["id"]))
+    if parallel is not None:
+        if parallel < 1:
+            raise StoreError("Parallel count must be positive")
+        selected = []
+        for row in ranked:
+            key = row["id"]
+            ticket = by_id[key]
+            paths = ticket["files"]
+            conflicts = sorted({reserved[path] for path in paths if path in reserved})
+            if conflicts:
+                excluded[key] = ["overlap with " + ", ".join(conflicts)]
+                continue
+            reserved.update(dict.fromkeys(paths, key))
+            selected.append({**row, "files": paths, "external_ids": ticket["external_ids"]})
+            if len(selected) == parallel:
+                break
+        ranked = selected
+    return {"ranked": ranked, "excluded": excluded, "errors": errors, "sprint": sprint.get("name")}
 
 
 def cmd_next(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    store.advisory = True
     tickets = store.load_tickets()
     by_id = {ticket["id"]: ticket for ticket in tickets}
-    candidates = _actionable_candidates(tickets, by_id)
+    candidates = _selection(store, tickets, by_id, store.load_config(), args)["ranked"]
     if not candidates:
-        output(args, None, "No actionable ready tickets. Triage the inbox or backlog first.")
+        output(args, None, "No actionable local tickets. Check the configured tracker or local queue.")
         return
-    ticket = candidates[0]
+    ticket = by_id[candidates[0]["id"]]
     relative = str(ticket["_path"].relative_to(store.root))
     output(args, summary(ticket, relative), f"{ticket['id']}\t{ticket['priority']}\t{ticket['type']}\t{ticket['area']}\t{ticket['title']}\t{relative}")
 
@@ -214,6 +298,13 @@ def _context_summary(ticket: dict[str, Any], unresolved: list[str] | None = None
         "type": ticket["type"],
         "area": ticket["area"],
     }
+    for key in ("external_ids", "files", "tracker_checkpoint", "uid", "external_uuid"):
+        if ticket.get(key):
+            data[key] = ticket[key]
+    if ticket["owner"] != "agent":
+        data["owner"] = ticket["owner"]
+    if ticket["risk"] != "medium":
+        data["risk"] = ticket["risk"]
     if unresolved:
         data["waiting_on"] = unresolved
     return data
@@ -228,7 +319,7 @@ def _latest_evidence(ticket: dict[str, Any]) -> str:
 
 
 def _next_action(ticket: dict[str, Any], unresolved: list[str]) -> str:
-    if unresolved:
+    if unresolved and ticket.get("status") not in CLOSED_STATUSES:
         return "Resolve dependencies: " + ", ".join(unresolved) + "."
     return {
         "inbox": "Triage the request into backlog or ready.",
@@ -257,6 +348,12 @@ def _ticket_context(
         "validation": body.get("validation", ""),
         "next_action": _next_action(ticket, unresolved),
     }
+    if policies := tracker.policies(config):
+        packet["trackers"] = policies
+    gaps = readiness_problems(ticket)
+    if gaps and ticket["status"] in ("ready", "in_progress", "review"):
+        packet["gaps"] = gaps
+        packet["next_action"] = "Refine the missing requirements."
     if ticket.get("depends_on"):
         packet["depends_on"] = ticket["depends_on"]
     if unresolved:
@@ -277,6 +374,7 @@ def _ticket_context_text(packet: dict[str, Any]) -> str:
     label = DISPLAY_STATUS.get(str(packet["status"]), str(packet["status"]))
     lines = [
         f"{packet['id']} · {label} · {packet['priority']} · {packet['type']} · {packet['area']}",
+        packet["title"],
         f"Policy: {str(packet['policy']).title()}",
         f"Goal: {packet['context']}",
         "Acceptance:",
@@ -295,20 +393,24 @@ def _ticket_context_text(packet: dict[str, Any]) -> str:
         lines.extend(["Handoff:", str(packet["handoff"])])
     if packet.get("closure"):
         lines.append("Closure: " + str(packet["closure"]))
+    for key in ("owner", "risk", "external_ids", "trackers", "files", "gaps", "claim"):
+        if packet.get(key):
+            lines.append(f"{key.replace('_', ' ').title()}: {_json_text(packet[key])}")
     lines.append("Next action: " + str(packet["next_action"]))
     return "\n".join(lines)
 
 
 def _session_context(
+    candidates,
     tickets: list[dict[str, Any]],
     config: dict[str, Any],
     by_id: dict[str, dict[str, Any]],
+    errors: list[str],
 ) -> dict[str, Any]:
     active = sorted(
         [ticket for ticket in tickets if ticket.get("status") in {"in_progress", "review", "blocked"}],
         key=_sort_key,
     )
-    candidates = _actionable_candidates(tickets, by_id)
     waiting = sorted(
         [
             ticket
@@ -320,21 +422,16 @@ def _session_context(
     packet: dict[str, Any] = {
         "project": config.get("project", {}).get("name", "Repository"),
         "policy": _policy(config),
-        "active": [
-            _context_summary(ticket, _unresolved_dependencies(ticket, by_id))
-            for ticket in active
-        ],
+        "active": [_context_summary(ticket, _unresolved_dependencies(ticket, by_id)) for ticket in active],
         "next": _context_summary(candidates[0]) if candidates else None,
         "waiting": [
-            _context_summary(ticket, _unresolved_dependencies(ticket, by_id))
-            for ticket in waiting
+            _context_summary(ticket, _unresolved_dependencies(ticket, by_id)) for ticket in waiting
         ],
         "queue": {
             "inbox": sum(ticket.get("status") == "inbox" for ticket in tickets),
             "backlog": sum(ticket.get("status") == "backlog" for ticket in tickets),
         },
     }
-    errors = _dependency_errors(tickets)
     if errors:
         packet["integrity_errors"] = errors
     return packet
@@ -367,8 +464,16 @@ def _session_context_text(packet: dict[str, Any]) -> str:
     lines.append(f"Queue: {queue['inbox']} inbox · {queue['backlog']} backlog")
     errors = packet.get("integrity_errors", [])
     lines.append("Integrity: OK" if not errors else f"Integrity: {len(errors)} dependency error(s); run doctor")
-    if active:
+    for key in ("trackers", "sprint", "omitted"):
+        if packet.get(key):
+            lines.append(f"{key.replace('_', ' ').title()}: {_json_text(packet[key])}")
+    primary = [name.title() for name, cfg in packet.get("trackers", {}).items() if cfg["mode"] == "external-primary"]
+    if primary:
+        lines.append("Next action: check live planning and status in " + ", ".join(primary) + ".")
+    elif any(t["status"] == "in_progress" for t in active):
         lines.append("Next action: resume the active ticket; use context <id> for its working packet.")
+    elif any(t["status"] == "review" for t in active):
+        lines.append("Next action: review submitted work.")
     elif next_ticket:
         lines.append("Next action: use context --next, then move that ticket to in_progress.")
     else:
@@ -378,39 +483,56 @@ def _session_context_text(packet: dict[str, Any]) -> str:
 
 def cmd_context(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    store.advisory = True
     config = store.load_config()
     tickets = store.load_tickets()
     by_id = {ticket["id"]: ticket for ticket in tickets}
     if args.ticket_id and args.next:
         raise StoreError("Choose a ticket id or --next, not both.")
-    if args.next:
-        candidates = _actionable_candidates(tickets, by_id)
-        if not candidates:
-            output(args, None, "No actionable ready tickets. Triage the inbox or backlog first.")
-            return
-        packet = _ticket_context(candidates[0], config, by_id)
-        output(args, packet, _ticket_context_text(packet))
+    candidates = []
+    if not args.ticket_id:
+        selection = _selection(store, tickets, by_id, config, args)
+        candidates = [by_id[row["id"]] for row in selection["ranked"]]
+    if args.next and not candidates:
+        output(args, None, "No actionable ready tickets. Check dependencies, assignments and readiness.")
         return
-    if args.ticket_id:
-        packet = _ticket_context(store.find(args.ticket_id, tickets), config, by_id)
-        output(args, packet, _ticket_context_text(packet))
-        return
-    packet = _session_context(tickets, config, by_id)
-    output(args, packet, _session_context_text(packet))
+    if args.ticket_id or args.next:
+        ticket = candidates[0] if args.next else store.find(args.ticket_id, tickets)
+        packet = _ticket_context(ticket, config, by_id)
+        claim = coordination.claims(store.root).get(ticket["id"])
+        if claim:
+            packet["claim"] = claim
+        formatter = _ticket_context_text
+    else:
+        packet = _session_context(candidates, tickets, config, by_id, selection["errors"])
+        limit = 3 if args.brief else max(1, args.limit)
+        for field in ("active", "waiting", "integrity_errors"):
+            if len(packet.get(field, [])) > limit:
+                packet.setdefault("omitted", {})[field] = len(packet[field]) - limit
+                packet[field] = packet[field][:limit]
+        if policies := tracker.policies(config):
+            packet["trackers"] = policies
+        sprint = load_json(_sprint_path(store), {})
+        if sprint:
+            packet["sprint"] = {k: sprint[k] for k in ("name", "goal", "end") if k in sprint}
+        formatter = _session_context_text
+    output(args, packet, formatter(packet))
 
 
 def cmd_edit(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
     with store.lock():
         ticket = store.find(args.ticket_id)
-        fields = ["title", "type", "priority", "severity", "area", "owner", "estimate", "risk", "source"]
+        coordination.enforce(store.root, ticket)
+        previous = evidence.requirements(ticket)
+        fields = ["title", "type", "priority", "severity", "area", "owner", "estimate", "risk", "source", "rollback"]
         changed_fields: list[str] = []
         for field in fields:
             value = getattr(args, field)
             if value is not None:
                 ticket[field] = value
                 changed_fields.append(field)
-        for field in ("labels",):
+        for field in ("labels", "files"):
             value = getattr(args, field)
             if value is not None:
                 ticket[field] = csv_items(value)
@@ -426,6 +548,9 @@ def cmd_edit(args: argparse.Namespace) -> None:
             external_id = _compact(external_id)
             if not separator or not provider or not external_id:
                 raise StoreError("--external-id must use provider=id, for example linear=ENG-42.")
+            if external_id != ticket["external_ids"].get(provider):
+                for name in ("external_uuid", "tracker_checkpoint"):
+                    ticket.get(name, {}).pop(provider, None)
             ticket.setdefault("external_ids", {})[provider] = external_id
             changed_fields.append(f"external_ids.{provider}")
         for provider in args.remove_external_id or []:
@@ -434,7 +559,19 @@ def cmd_edit(args: argparse.Namespace) -> None:
                 raise StoreError("--remove-external-id requires a provider name.")
             if provider in ticket.setdefault("external_ids", {}):
                 del ticket["external_ids"][provider]
+                for name in ("external_uuid", "tracker_checkpoint"):
+                    ticket.get(name, {}).pop(provider, None)
                 changed_fields.append(f"external_ids.{provider}")
+        if previous != evidence.requirements(ticket):
+            if ticket["status"] in CLOSED_STATUSES:
+                raise StoreError("Reopen closed work before changing requirements")
+            evidence.reset(ticket, "Requirements changed")
+        if "files" in changed_fields and ticket["id"] in coordination.claims(store.root):
+            coordination.enforce(store.root, ticket)
+            coordination.claim(store.root, ticket, coordination.claims(store.root)[ticket["id"]]["agent"])
+        errors = _dependency_errors(store.load_tickets())
+        if errors:
+            raise StoreError("; ".join(errors))
         if not changed_fields:
             raise StoreError("No edit fields were provided.")
         stamp = now()
@@ -472,11 +609,27 @@ def cmd_move(args: argparse.Namespace) -> None:
             raise StoreError(f"{ticket['id']} is closed; use reopen instead of move.")
         override = _override_allowed(args)
         if args.status not in TRANSITIONS.get(old, set()) and not override:
-            raise StoreError(f"Invalid transition: {old} -> {args.status}. Use --override with --reason if intentional.")
+            raise StoreError(
+                f"Invalid transition: {old} -> {args.status}. Use --override with --reason if intentional."
+            )
         problems = readiness_problems(ticket) if args.status in {"ready", "in_progress", "review"} else []
+        coordination.enforce(store.root, ticket, args.agent)
+        if args.status in {"in_progress", "review"}:
+            waiting = _unresolved_dependencies(ticket, {t["id"]: t for t in store.load_tickets()})
+            if waiting:
+                problems.append("waiting on " + ", ".join(waiting))
         if problems and _policy(config) == "guarded" and not override:
             raise StoreError("Ticket is not ready for that status:\n- " + "\n- ".join(problems))
         stamp = now()
+        if args.status == "in_progress":
+            existing = coordination.claims(store.root).get(ticket["id"], {})
+            coordination.claim(
+                store.root, ticket, args.agent or existing.get("agent") or ticket.get("owner", "agent")
+            )
+        elif args.status in ("backlog", "ready", "blocked") and ticket["id"] in coordination.claims(
+            store.root
+        ):
+            coordination.claim(store.root, ticket, None, release=True)
         ticket["status"] = args.status
         ticket["updated"] = stamp
         note = f"{stamp} moved from {old} to {args.status}."
@@ -490,22 +643,41 @@ def cmd_move(args: argparse.Namespace) -> None:
 
 def cmd_validate(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    extra = {}
+    ticket = store.find(args.ticket_id)
+    if ticket["status"] in CLOSED_STATUSES:
+        raise StoreError("Reopen closed work before validation")
+    original_hash = ticket["_hash"]
+    coordination.enforce(store.root, ticket)
+    if args.run is not None:
+        import shlex
+
+        if args.result or args.command:
+            raise StoreError("--run cannot be combined with a supplied result or command")
+        command = shlex.join(args.run)
+        extra = evidence.execute(store.root, args.run, args.timeout)
+        args.result = extra.pop("result")
+    else:
+        if not args.result:
+            raise StoreError("Specify --result or --run")
+        command = _compact(args.command or "manual validation")
+        extra = evidence.source(store.root)
     with store.lock():
-        if args.result == "skipped" and not _compact(args.notes or ""):
-            raise StoreError("Skipped validation requires --notes with the reason and remaining risk.")
         ticket = store.find(args.ticket_id)
-        stamp = now()
-        command = _compact(args.command) if args.command else "manual validation"
-        note = f"- {stamp} [{args.result.upper()}] `{command}`"
-        if args.notes:
-            note += f" — {_compact(args.notes)}"
-        evidence = str(ticket["body"].get("evidence", "")).strip()
-        ticket["body"]["evidence"] = note if evidence in {"", "Not recorded."} else f"{evidence}\n{note}"
-        ticket["updated"] = stamp
-        ticket.setdefault("activity", []).append(f"{stamp} recorded {args.result} validation: {command}.")
+        coordination.enforce(store.root, ticket)
+        if ticket["_hash"] != original_hash:
+            raise StoreError("Ticket changed during validation. Check the current revision and rerun.")
+        evidence.record(ticket, command, args.result, _compact(args.notes or ""), args.criterion, extra)
         store.save_ticket(ticket)
         store.render_all()
-    output(args, {"id": ticket["id"], "result": args.result, "command": command}, f"Recorded {args.result} validation for {ticket['id']}")
+    output(
+        args,
+        {"id": ticket["id"], "result": args.result, "command": command, **extra},
+        f"Recorded {args.result} validation for {ticket['id']}",
+    )
+
+    if args.run and args.result == "failed":
+        raise SystemExit(1)
 
 
 def cmd_close(args: argparse.Namespace) -> None:
@@ -520,11 +692,18 @@ def cmd_close(args: argparse.Namespace) -> None:
         status = "wont_do" if args.wont_do else "done"
         override = _override_allowed(args)
         problems = [] if args.wont_do else closure_problems(ticket)
+        if not args.wont_do:
+            waiting = _unresolved_dependencies(ticket, {t["id"]: t for t in store.load_tickets()})
+            if waiting:
+                problems.append("waiting on " + ", ".join(waiting))
+            problems.extend("stale validation: " + cmd for cmd in evidence.stale(ticket, store.root))
         if not args.wont_do and _policy(config) == "guarded" and ticket["status"] != "review":
             problems.insert(0, "guarded policy requires review status before done")
         if problems and _policy(config) == "guarded" and not override:
             raise StoreError("Ticket does not satisfy guarded closure:\n- " + "\n- ".join(problems))
         stamp = now()
+        if ticket["id"] in coordination.claims(store.root):
+            coordination.claim(store.root, ticket, None, release=True)
         ticket["status"] = status
         ticket["updated"] = stamp
         ticket["body"]["closure"] = args.resolution.strip()
@@ -534,7 +713,10 @@ def cmd_close(args: argparse.Namespace) -> None:
         ticket.setdefault("activity", []).append(note)
         store.save_ticket(ticket)
         store.render_all()
-    output(args, {"id": ticket["id"], "status": status, "override": override}, f"Closed {ticket['id']} as {status}")
+    details = {"id": ticket["id"], "status": status, "override": override, "warnings": problems}
+    output(
+        args, details, f"Closed {ticket['id']} as {status}" + "".join("\nWarning: " + p for p in problems)
+    )
 
 
 def cmd_reopen(args: argparse.Namespace) -> None:
@@ -544,6 +726,10 @@ def cmd_reopen(args: argparse.Namespace) -> None:
         ticket = store.find(args.ticket_id)
         if ticket["status"] not in CLOSED_STATUSES:
             raise StoreError(f"{ticket['id']} is not closed.")
+        if not _compact(args.reason):
+            raise StoreError("Reopening requires a reason")
+        ticket.pop("archived", None)
+        ticket.pop("checkpoint", None)
         old = ticket["status"]
         if args.status == "ready" and _policy(config) == "guarded":
             problems = readiness_problems(ticket)
@@ -553,7 +739,10 @@ def cmd_reopen(args: argparse.Namespace) -> None:
         ticket["status"] = args.status
         ticket["updated"] = stamp
         ticket["body"]["closure"] = "Open."
-        ticket.setdefault("activity", []).append(f"{stamp} reopened from {old} to {args.status}: {_compact(args.reason)}")
+        evidence.reset(ticket, "Reopened")
+        ticket.setdefault("activity", []).append(
+            f"{stamp} reopened from {old} to {args.status}: {_compact(args.reason)}"
+        )
         store.save_ticket(ticket)
         store.render_all()
     output(args, {"id": ticket["id"], "from": old, "to": args.status}, f"Reopened {ticket['id']} as {args.status}")
@@ -619,55 +808,44 @@ def cmd_render(args: argparse.Namespace) -> None:
     output(args, {"changed": sorted(changed)}, f"Rendered ticket views; changed {len(changed)} file(s).")
 
 
-def _dependency_errors(tickets: list[dict[str, Any]]) -> list[str]:
-    by_id = {ticket["id"]: ticket for ticket in tickets}
-    errors: list[str] = []
-    for ticket in tickets:
-        for dependency in ticket.get("depends_on", []):
-            if dependency == ticket["id"]:
-                errors.append(f"{ticket['id']}: depends on itself")
-            elif dependency not in by_id:
-                errors.append(f"{ticket['id']}: missing dependency {dependency}")
-            elif ticket["id"] not in by_id[dependency].get("blocks", []):
-                errors.append(f"{ticket['id']}: dependency {dependency} is missing the reciprocal blocks link")
-        for blocked in ticket.get("blocks", []):
-            if blocked not in by_id:
-                errors.append(f"{ticket['id']}: missing blocked ticket {blocked}")
-            elif ticket["id"] not in by_id[blocked].get("depends_on", []):
-                errors.append(f"{ticket['id']}: blocks {blocked} is missing the reciprocal dependency link")
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(ticket_id: str, trail: list[str]) -> None:
-        if ticket_id in visiting:
-            errors.append("dependency cycle: " + " -> ".join([*trail, ticket_id]))
-            return
-        if ticket_id in visited or ticket_id not in by_id:
-            return
-        visiting.add(ticket_id)
-        for dependency in by_id[ticket_id].get("depends_on", []):
-            visit(dependency, [*trail, ticket_id])
-        visiting.remove(ticket_id)
-        visited.add(ticket_id)
-
-    for ticket_id in by_id:
-        visit(ticket_id, [])
-    return list(dict.fromkeys(errors))
-
-
 def cmd_doctor(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
+    from .render import view_contents
+
+    if args.repair and not args.dry_run:
+        with store.lock():
+            store.repair = True
+            store.render_all()
     config = store.load_config()
     tickets = store.load_tickets()
     errors = _dependency_errors(tickets)
+    by_id = {t["id"]: t for t in tickets}
+    needs_views = store.needs_views(config, tickets)
+    views = view_contents(store, config, tickets) if needs_views else {}
+    for file, expected in views.items():
+        if file.is_symlink() or not file.is_file() or file.read_text(encoding="utf-8") != expected:
+            errors.append(f"{file.relative_to(store.root)} missing or stale. Run doctor --repair.")
+    sprint = load_json(_sprint_path(store), {})
+    known = {t["id"] for t in tickets}
+    errors.extend(f"Unknown sprint ticket {tid}" for tid in sprint.get("tickets", []) if tid not in known)
     warnings: list[str] = []
     for ticket in tickets:
         if ticket["status"] in {"ready", "in_progress", "review"}:
             problems = readiness_problems(ticket)
+            if ticket["status"] != "ready":
+                problems.extend(f"waiting on {key}" for key in _unresolved_dependencies(ticket, by_id))
+            if ticket["status"] == "review":
+                problems.extend(
+                    f"failed check: {key}"
+                    for key, c in evidence.current(ticket).items()
+                    if c["result"] == "failed"
+                )
+                problems.extend(f"stale validation: {key}" for key in evidence.stale(ticket, store.root))
             target = errors if _policy(config) == "guarded" else warnings
             target.extend(f"{ticket['id']}: {problem}" for problem in problems)
         if ticket["status"] == "done":
             problems = closure_problems(ticket)
+            problems.extend(f"waiting on {key}" for key in _unresolved_dependencies(ticket, by_id))
             target = errors if _policy(config) == "guarded" else warnings
             target.extend(f"{ticket['id']}: {problem}" for problem in problems)
     registry = load_json(store.registry_path, {})
@@ -675,9 +853,13 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         summary(ticket, str(ticket["_path"].relative_to(store.root)))
         for ticket in sorted(tickets, key=lambda item: item["id"])
     ]
-    if registry.get("tickets", []) != expected_registry:
+    if needs_views and (not store.registry_path.is_file() or registry.get("tickets") != expected_registry):
         errors.append("REGISTRY.json is stale; run render")
     data = {"schema_version": config.get("schema_version"), "tickets": len(tickets), "errors": errors, "warnings": warnings}
+    if args.repair and args.dry_run:
+        data["would_repair"] = [e for e in errors if "stale" in e and "validation" not in e]
+        output(args, data, "Repair preview\n" + "\n".join(data["would_repair"]))
+        return
     if errors:
         if args.json:
             print(_json_text(data))
@@ -694,8 +876,11 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
 def cmd_migrate(args: argparse.Namespace) -> None:
     store = TicketStore(root_path(args))
-    with store.lock():
-        report = store.migrate(dry_run=args.dry_run)
+    if args.dry_run:
+        report = store.migrate(dry_run=True)
+    else:
+        with store.lock():
+            report = store.migrate()
     output(args, report, f"Migration status: {report['status']} (schema {report['from_schema']} -> {report['to_schema']})")
 
 
@@ -724,11 +909,7 @@ def cmd_sprint_start(args: argparse.Namespace) -> None:
                 counter += 1
             write_json(archive, replaced)
         tickets = store.load_tickets()
-        by_id = {ticket["id"]: ticket for ticket in tickets}
-        ticket_ids = csv_items(args.tickets)
-        missing = [ticket_id for ticket_id in ticket_ids if ticket_id not in by_id]
-        if missing:
-            raise StoreError("Ticket not found: " + ", ".join(missing))
+        ticket_ids = list(dict.fromkeys(store.find(k, tickets)["id"] for k in csv_items(args.tickets)))
         stamp = now()
         sprint = {
             "name": _compact(args.name),
@@ -755,11 +936,7 @@ def cmd_sprint_add(args: argparse.Namespace) -> None:
         if not sprint:
             raise StoreError("No active sprint found.")
         tickets = store.load_tickets()
-        known = {ticket["id"] for ticket in tickets}
-        additions = csv_items(args.tickets)
-        missing = [ticket_id for ticket_id in additions if ticket_id not in known]
-        if missing:
-            raise StoreError("Ticket not found: " + ", ".join(missing))
+        additions = list(dict.fromkeys(store.find(k, tickets)["id"] for k in csv_items(args.tickets)))
         sprint["tickets"] = list(dict.fromkeys([*sprint.get("tickets", []), *additions]))
         sprint["updated"] = now()
         write_json(path, sprint)
@@ -773,6 +950,8 @@ def cmd_sprint_status(args: argparse.Namespace) -> None:
     if not sprint:
         output(args, None, "No active sprint.")
         return
+    sprint["live"] = {k: store.find(k)["status"] for k in sprint["tickets"]}
+    sprint["suggested_carryover"] = [k for k,v in sprint["live"].items() if v not in CLOSED_STATUSES]
     output(args, sprint, f"{sprint['name']}\t{sprint['status']}\t{sprint['goal']}\t{','.join(sprint.get('tickets', []))}")
 
 
@@ -783,10 +962,14 @@ def cmd_sprint_close(args: argparse.Namespace) -> None:
         sprint = load_json(path, None)
         if not sprint:
             raise StoreError("No active sprint found.")
-        carryover = csv_items(args.carryover)
-        invalid = [ticket_id for ticket_id in carryover if ticket_id not in sprint.get("tickets", [])]
-        if invalid:
-            raise StoreError("Carryover tickets must belong to the sprint: " + ", ".join(invalid))
+        carryover = list(dict.fromkeys(store.find(k)["id"] for k in csv_items(args.carryover)))
+        unfinished = [k for k in sprint["tickets"] if store.find(k)["status"] not in CLOSED_STATUSES]
+        if set(carryover) - set(unfinished) or not args.summary.strip():
+            raise StoreError("Supply an outcome and only carry over unfinished sprint tickets.")
+        if unfinished and _policy(store.load_config()) == "guarded":
+            if set(carryover) != set(unfinished) or not (args.carryover_note or "").strip():
+                raise StoreError("Guarded sprint requires all unfinished tickets and a carryover note")
+        carryover = carryover or unfinished
         stamp = now()
         sprint.update({"status": "closed", "closed": stamp, "updated": stamp, "summary": args.summary, "carryover": carryover, "carryover_note": args.carryover_note or ""})
         archive = store.directory / "sprints" / f"{stamp[:10]}-{slugify(sprint['name'])}.json"
@@ -795,7 +978,8 @@ def cmd_sprint_close(args: argparse.Namespace) -> None:
             archive = store.directory / "sprints" / f"{stamp[:10]}-{slugify(sprint['name'])}-{counter}.json"
             counter += 1
         write_json(archive, sprint)
-        path.unlink()
+        from .util import remove_file
+        remove_file(path)
         store.render_all()
     output(args, sprint, f"Closed sprint: {sprint['name']}")
 
@@ -805,7 +989,7 @@ def _tracker_document(provider: str, mode: str, project: str) -> str:
 
 Provider: `{provider}`
 Mode: `{mode}`
-External project: `{project or 'not configured'}`
+External project: `{project or "not configured"}`
 
 This file is connector guidance. Agent Ticketing OS does not install a background agent, poll the tracker, or synchronize automatically.
 
@@ -830,6 +1014,20 @@ def cmd_tracker_setup(args: argparse.Namespace) -> None:
             "automatic_sync": False,
         }
         existing = config.setdefault("trackers", {}).get(args.provider, {})
+        candidate = {**existing, **candidate}
+        candidate.pop("updated", None)
+        if not args.external_project and existing.get("external_project"):
+            candidate["external_project"] = existing["external_project"]
+        for key in ("team", "states"):
+            if existing.get(key):
+                candidate[key] = existing[key].copy() if key == "states" else existing[key]
+        if getattr(args, "team", None):
+            candidate["team"] = args.team
+        for pair in getattr(args, "state", []):
+            raw, _, value = pair.partition("=")
+            if not raw.strip() or value not in STATUSES:
+                raise StoreError("--state requires Remote name=local_status")
+            candidate.setdefault("states", {})[raw.strip().casefold()] = value
         comparable_existing = {key: existing.get(key) for key in candidate}
         changed = comparable_existing != candidate
         tracker = {**candidate, "updated": now() if changed else existing.get("updated", now())}
@@ -838,7 +1036,10 @@ def cmd_tracker_setup(args: argparse.Namespace) -> None:
             config["updated"] = tracker["updated"]
         write_json(store.config_path, config)
         write_json(store.directory / "trackers" / f"{args.provider}.json", tracker)
-        atomic_write(store.directory / "trackers" / f"{args.provider}.md", _tracker_document(args.provider, args.mode, tracker["external_project"]))
+        atomic_write(
+            store.directory / "trackers" / f"{args.provider}.md",
+            _tracker_document(args.provider, args.mode, tracker["external_project"]),
+        )
         store.render_all()
     output(args, tracker, f"Configured {args.provider} tracker guidance; no automatic synchronization was enabled.")
 
@@ -878,6 +1079,56 @@ def _add_override(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--reason", help="Required explanation for an override.")
 
 
+def cmd_project(args):
+    from . import installation
+
+    store = TicketStore(root_path(args))
+    op = args.operation
+    write = op in ("claim", "release") or bool(getattr(args, "apply", False))
+    if op == "handoff":
+        write = args.next is not None
+    with store.lock() if write else nullcontext():
+        config = store.load_config()
+        if op == "uninstall":
+            data = installation.uninstall(store, args.apply)
+        elif op == "recover":
+            data = installation.recover(store, args)
+        elif op == "reconcile":
+            data = tracker.reconciliation(store, args)
+        elif op == "linear":
+            data = tracker.links(store, config, args.issue)
+        elif op == "claims":
+            data = coordination.claims(store.root)
+        else:
+            tickets = store.load_tickets()
+            by_id = {t["id"]: t for t in tickets}
+            if op == "recommend":
+                data = _selection(store, tickets, by_id, config, args)
+                if args.parallel is None:
+                    data["ranked"] = data["ranked"][:args.limit]
+            elif op in ("claim", "release"):
+                t = store.find(args.ticket_id)
+                if op == "claim" and (t["status"] not in ("ready", "in_progress", "review")
+                                      or _unresolved_dependencies(t, by_id)):
+                    raise StoreError("Only dependency-clear, actionable tickets can be claimed")
+                entry = coordination.claim(store.root, t, args.agent, release=op == "release", reason=args.reason)
+                t["updated"] = now()
+                t["activity"].append(_compact(f"{t['updated']} {op} {args.agent} {args.reason or ''}"))
+                store.save_ticket(t)
+                store.render_all()
+                data = {"id": t["id"], "claim": entry}
+            else:
+                ticket = store.find(args.ticket_id) if args.ticket_id else handoff.active(tickets)
+                data = _ticket_context(ticket, config, by_id)
+                details = handoff.details(store, ticket, args)
+                if data.get("waiting_on"):
+                    details.pop("next_action", None)
+                    if op == "review":
+                        details["issues"].append("waiting on " + ", ".join(data["waiting_on"]))
+                data.update(details)
+    print(_json_text(data) if args.json else json.dumps(data, indent=2, ensure_ascii=False))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=f"Agent Ticketing OS {SYSTEM_VERSION}")
     parser.add_argument("--root", default=".", help="Target repository root.")
@@ -887,7 +1138,9 @@ def build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install", help="Install or safely upgrade the complete system.")
     _add_common(install)
     install.add_argument("--profile", choices=["standard", "guarded", "generic", "strict"])
-    install.add_argument("--operating", choices=["compact", "extended"], default="compact")
+    install.add_argument("--operating", choices=["compact", "extended"])
+    install.add_argument("--dry-run", action="store_true")
+    install.add_argument("--local-views", action="store_true")
     install.set_defaults(func=cmd_install)
 
     init = sub.add_parser("init", help="Initialize ticketing only (legacy-compatible command).")
@@ -901,8 +1154,8 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--title", required=True)
     new.add_argument("--type", choices=TYPES, default="feature")
     new.add_argument("--status", choices=STATUSES)
-    new.add_argument("--priority", choices=PRIORITIES, default="P2")
-    for name in ("severity", "area", "owner", "estimate", "risk", "labels", "depends-on", "blocks", "source", "context", "acceptance", "notes", "validation", "handoff"):
+    new.add_argument("--priority", choices=PRIORITIES)
+    for name in ("severity", "area", "owner", "estimate", "risk", "labels", "depends-on", "blocks", "source", "context", "acceptance", "notes", "validation", "handoff", "files", "rollback"):
         new.add_argument(f"--{name}", dest=name.replace("-", "_"))
     new.set_defaults(func=cmd_new)
 
@@ -916,6 +1169,10 @@ def build_parser() -> argparse.ArgumentParser:
     list_cmd.add_argument("--status", choices=STATUSES)
     list_cmd.add_argument("--type", choices=TYPES)
     list_cmd.add_argument("--area")
+    for field in ("owner", "risk", "label", "search", "priority"):
+        list_cmd.add_argument("--" + field)
+    list_cmd.add_argument("--sprint", action="store_true")
+    list_cmd.add_argument("--archived", action="store_true")
     list_cmd.set_defaults(func=cmd_list)
 
     next_cmd = sub.add_parser("next", help="Select the highest-priority actionable ready ticket.")
@@ -926,12 +1183,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(context)
     context.add_argument("ticket_id", nargs="?")
     context.add_argument("--next", action="store_true", help="Return the next actionable ready ticket packet.")
+    context.add_argument("--limit", type=int, default=8)
+    context.add_argument("--brief", action="store_true")
+    for selection in (context, next_cmd):
+        selection.add_argument("--agent")
+        selection.add_argument("--sprint", action="store_true")
     context.set_defaults(func=cmd_context)
 
     edit = sub.add_parser("edit", help="Edit ticket metadata or narrative fields.")
     _add_common(edit)
     edit.add_argument("ticket_id")
-    for name in ("title", "type", "priority", "severity", "area", "owner", "estimate", "risk", "labels", "source", "context", "acceptance", "notes", "validation", "handoff"):
+    for name in ("title", "type", "priority", "severity", "area", "owner", "estimate", "risk", "labels", "source", "context", "acceptance", "notes", "validation", "handoff", "files", "rollback"):
         edit.add_argument(f"--{name}")
     edit.add_argument("--external-id", action="append", help="Set provider=id metadata; may be repeated.")
     edit.add_argument("--remove-external-id", action="append", help="Remove one provider id; may be repeated.")
@@ -948,12 +1210,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_override(move)
     move.add_argument("ticket_id")
     move.add_argument("status", choices=STATUSES)
+    move.add_argument("--agent")
     move.set_defaults(func=cmd_move)
 
     validate = sub.add_parser("validate", help="Record validation evidence.")
     _add_common(validate)
     validate.add_argument("ticket_id")
-    validate.add_argument("--result", choices=["passed", "failed", "skipped"], required=True)
+    validate.add_argument("--result", choices=["passed", "failed", "skipped"])
+    validate.add_argument("--criterion", type=int, action="append", default=[])
+    validate.add_argument("--timeout", type=int, default=300)
+    validate.add_argument("--run", nargs=argparse.REMAINDER, help="Explicit command and arguments, last option.")
     validate.add_argument("--command")
     validate.add_argument("--notes")
     validate.set_defaults(func=cmd_validate)
@@ -991,6 +1257,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="Validate canonical state without mutating it.")
     _add_common(doctor)
+    doctor.add_argument("--repair", action="store_true")
+    doctor.add_argument("--dry-run", action="store_true")
     doctor.set_defaults(func=cmd_doctor)
 
     migrate = sub.add_parser("migrate", help="Migrate an existing ticket schema safely.")
@@ -1031,6 +1299,8 @@ def build_parser() -> argparse.ArgumentParser:
     tracker.add_argument("--mode", choices=TRACKER_MODES, default="hybrid")
     tracker.add_argument("--external-project", default="")
     tracker.add_argument("--connector", default="")
+    tracker.add_argument("--team")
+    tracker.add_argument("--state",action="append",default=[])
     tracker.set_defaults(func=cmd_tracker_setup)
 
     operating = sub.add_parser("operating-init", help="Legacy-compatible operating-document installer.")
@@ -1057,6 +1327,52 @@ def build_parser() -> argparse.ArgumentParser:
     linear.add_argument("--changelog-title", default="")
     linear.add_argument("--mcp-server", default="")
     linear.set_defaults(func=cmd_linear_setup)
+
+    def command(name, help):
+        p = sub.add_parser(name, help=help)
+        _add_common(p)
+        p.set_defaults(func=cmd_project, operation=name)
+        return p
+
+    command("claims", "Show current worktree claims.")
+    for name in ("claim", "release"):
+        p = command(name, "Reserve or release a ticket.")
+        p.add_argument("ticket_id")
+        p.add_argument("--agent", required=True)
+        p.add_argument("--reason", help="Reason for taking over another claim.")
+    for name in ("review", "handoff", "resume"):
+        p = command(name, {"review": "Inspect validation and changed files.",
+                           "handoff": "Show a handoff or save the next action.",
+                           "resume": "Compare the saved handoff with current work."}[name])
+        p.add_argument("ticket_id", nargs="?" if name == "resume" else None)
+        p.add_argument("--base")
+        if name == "review":
+            p.add_argument("--head", help="Require a clean checkout at this full Git commit ID.")
+        if name == "handoff":
+            p.add_argument("--next", help="Save this next action.")
+            p.add_argument("--risk")
+            p.add_argument("--decision")
+    p = command("recommend", "Rank available work and explain exclusions.")
+    p.add_argument("--agent")
+    p.add_argument("--sprint", action="store_true")
+    count = p.add_mutually_exclusive_group()
+    count.add_argument("--limit", type=int, default=5)
+    count.add_argument("--parallel", type=int, metavar="N", help="Suggest up to N tickets with disjoint declared files.")
+    p = command("linear", "Show local Linear links and the repository policy.")
+    p.add_argument("issue", nargs="?")
+    p = command("reconcile", "Preview a tracker snapshot or apply approved local fields.")
+    p.add_argument("--input", default="-")
+    p.add_argument("--provider", choices=TRACKER_PROVIDERS, default="linear")
+    p.add_argument("--apply", metavar="PREVIEW_HASH")
+    p.add_argument("--ids")
+    p.add_argument("--fields")
+    p.add_argument("--import-new", action="store_true")
+    p = command("recover", "Inspect or restore one canonical ticket from a corrected copy.")
+    p.add_argument("filename")
+    p.add_argument("--from-file", required=True)
+    p.add_argument("--apply", action="store_true")
+    p = command("uninstall", "Detach managed guidance and keep project work.")
+    p.add_argument("--apply", action="store_true")
     return parser
 
 
@@ -1065,7 +1381,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         args.func(args)
-    except (StoreError, OperatingError) as exc:
+    except (
+        StoreError,
+        OperatingError,
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        if getattr(args, "json", False):
+            print(_json_text({"error": str(exc)}))
+            return 1
         parser.exit(1, f"Error: {exc}\n")
     return 0
 

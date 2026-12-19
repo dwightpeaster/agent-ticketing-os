@@ -1,6 +1,6 @@
 {
   "name": "agent-ticketing-os",
-  "description": "Local-first tickets, concise agent workflows, sprints, and optional tracker guidance.",
+  "description": "Local Markdown tickets, Linear reconciliation, validation and handoffs.",
   "version": "0.4.0",
   "license": "MIT",
   "author": {

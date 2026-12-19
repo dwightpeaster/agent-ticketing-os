@@ -1,114 +1,65 @@
 # Agent Ticketing OS
 
-Agent Ticketing OS is a local-first ticketing and workflow system for coding agents. It keeps project work in readable Markdown files alongside the code so agents can capture tasks, select ready work, track progress, record validation, and leave useful handoffs.
+A local ticketing plugin for Codex and Claude Code. Keep work in Markdown alongside your code, link Linear issues and leave a clear next action for the next session. Python 3.10+ and the standard library are enough for the engine. Git enables shared claims across worktrees and source-aware validation.
 
-The default setup requires no hosted service and does not install a background agent.
+## Install this checkout
 
-## Install
+This local trial keeps the published 0.4.0 version. From this checkout on macOS or Linux, run the installer for the clients you use.
 
-### Codex
-
-Add the marketplace:
-
-```bash
-codex plugin marketplace add dwightpeaster/agent-ticketing-os
+```sh
+python3 install.py --codex --claude --dry-run
+python3 install.py --codex --claude
 ```
 
-Install the plugin:
+Use `--replace-marketplace` to switch an existing marketplace registration to this checkout. The installer backs up settings and verifies each selected plugin. Run without client flags for the CLI alone. The launcher in `~/.local/bin` uses this checkout, so keep it in place and add that directory to PATH. Rerun after changing the plugin, then restart Codex or run `/reload-plugins` in Claude Code.
 
-```bash
-codex plugin add agent-ticketing-os@agent-ticketing-os
+## Set up a project
+
+In the target repository invoke `$agent-ticketing-os` in Codex or `/agent-ticketing-os:agent-ticketing-os` in Claude Code. For a manual preview and setup, run the following.
+
+```sh
+ticketctl install --dry-run
+ticketctl install
+ticketctl doctor
+ticketctl context --brief
 ```
 
-Restart Codex after installation.
+Use `install --profile guarded` for enforced readiness and closure, `--operating extended` for optional guides or `--local-views` to ignore newly generated local views in Git. Already tracked files stay tracked. Reinstalling preserves the selected operating profile and customized guides. See [storage and recovery](plugins/agent-ticketing-os/references/schema.md).
 
-### Claude Code
+## Use Linear
 
-Run these commands inside Claude Code:
+Ask your agent to configure the team's tracker and source of truth. For example, “Use Linear as the planning system for team ENG.” To configure that policy and link an existing ticket directly, run the following.
 
-```text
-/plugin marketplace add dwightpeaster/agent-ticketing-os
-/plugin install agent-ticketing-os@agent-ticketing-os
-/reload-plugins
+```sh
+ticketctl tracker-setup --provider linear --mode external-primary --team ENG
+ticketctl edit T-0001 --external-id linear=ENG-42
+ticketctl linear
+ticketctl context ENG-42
 ```
 
-## Set Up A Repository
+The agent uses the connected tracker for live work. The CLI shows local state and can preview issue snapshots with `reconcile --input issues.json`. Only explicitly selected local fields can be applied after preview. There is no background sync. See [Linear reconciliation](plugins/agent-ticketing-os/references/tracker-setup.md).
 
-Open the repository in Codex or Claude Code and run the installer.
+## Daily work
 
-In Codex:
+Ask “What can I start?”, “What changed since the last handoff?” or “Is ENG-42 ready to close?” The following examples assume an existing ready ticket.
 
-```text
-$agent-ticketing-os
+```sh
+ticketctl recommend
+ticketctl context --next
+ticketctl move ENG-42 in_progress --agent backend
+ticketctl validate ENG-42 --criterion 1 --run python3 -m unittest
+ticketctl move ENG-42 review
+ticketctl review ENG-42 --base main
+ticketctl handoff ENG-42 --next "Verify retries" --risk "Double submit"
+ticketctl resume ENG-42
 ```
 
-In Claude Code:
+Put engine options before `--run`. Command arguments become evidence. Keep credentials out of arguments. Use `--result` for manually observed checks. Reopening resets eligibility while retaining history. Guarded closure checks current results and unfinished dependencies. See [workflow](plugins/agent-ticketing-os/references/workflow.md).
 
-```text
-/agent-ticketing-os:agent-ticketing-os
-```
+Use `recommend --parallel 3` to suggest up to three unclaimed ready tickets with complete requirements and distinct declared files. Check shared interfaces and live Linear blockers separately. The command does not launch agents or claim work.
 
-The installer creates the local ticket system and concise guidance for tickets, branches, commits, validation, review, and handoff. It can also safely upgrade an existing Agent Ticketing OS installation.
+For a PR, run `review ENG-42 --head FULL_SHA --base origin/main` using the actual PR head and current target ref. This requires a clean checkout at that commit. Omitting the base with `--head` shows the last commit. Review effort is advisory. Check returned issues, CI and approvals separately.
 
-Running the installer again is safe. Customized workflow documents are preserved.
+Use `claims` to inspect shared ownership. File overlap uses exact paths declared with `--files`. Independent clones do not share a claim ledger. The [sprint commands](plugins/agent-ticketing-os/references/sprints.md) can restrict selection to the current goal.
 
-## Use
-
-Ask the agent naturally for the work you want to manage:
-
-```text
-Create a ticket for the login redirect bug.
-Show me the current ticket board.
-What is ready to work on next?
-Move T-0004 to review.
-Record that the authentication tests passed for T-0004.
-Close T-0004 with the final resolution.
-```
-
-Agent Ticketing OS stores canonical tickets under `.tickets/tickets/` and generates the board, backlog, registry, changelog, and sprint views from those tickets.
-
-### Main Capabilities
-
-- `$agent-ticketing-os` installs, upgrades, or repairs the system.
-- `$agent-ticketing` manages tickets, dependencies, status, validation, and closure.
-- `$agent-operating-review` checks whether work is ready to start, review, close, or hand off.
-- `$agent-ticketing-sprint` manages optional goal-based sprints.
-- `$agent-ticketing-tracker` configures optional guidance for GitHub Issues, Jira, Linear, or another external tracker.
-
-### Guarded Workflow
-
-The default workflow provides guidance without blocking ordinary work. To enforce ticket-readiness and completion requirements, ask the installer to use guarded policy:
-
-```text
-$agent-ticketing-os using guarded policy
-```
-
-### Extended Guidance
-
-To add optional QA, release, security, writing, and repository-map guidance:
-
-```text
-$agent-ticketing-os using the extended operating kit
-```
-
-### External Trackers
-
-External tracker support is optional. It stores connector policy and stable external record IDs for use during active agent sessions. It does not install automatic synchronization, polling, webhooks, or a background agent.
-
-Ask the agent to configure the tracker and choose which system is the source of truth:
-
-```text
-Configure GitHub Issues as a hybrid external tracker.
-Use Linear as the primary planning system for this repository.
-```
-
-## Update
-
-Refresh the marketplace and reinstall the plugin:
-
-```bash
-codex plugin marketplace upgrade agent-ticketing-os
-codex plugin add agent-ticketing-os@agent-ticketing-os
-```
-
-Then run `$agent-ticketing-os` inside each repository that should be upgraded.
+Run `python3 -m unittest discover -s tests -v` from this checkout for the offline regression suite.

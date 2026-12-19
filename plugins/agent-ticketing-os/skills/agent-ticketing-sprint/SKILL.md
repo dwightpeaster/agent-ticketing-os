@@ -13,7 +13,7 @@ Read `references/sprints.md` when changing sprint policy or resolving unusual ca
 
 1. Ensure ticketing is initialized.
 2. Confirm one clear sprint goal and exclusions.
-3. Use `context` to inspect active work and `context --next` to select actionable work.
+3. Use `recommend` and `claims` to inspect work. Use `context --next --sprint` during the sprint.
 4. Start or update the sprint through the deterministic engine.
 5. On close, summarize the outcome and identify carryover explicitly.
 
@@ -23,7 +23,7 @@ Prefer the deterministic sprint commands:
 python3 <package-root>/scripts/ticketctl.py sprint start --root . --name "<name>" --goal "<goal>" --tickets T-0001,T-0002
 python3 <package-root>/scripts/ticketctl.py sprint add --root . --tickets T-0003
 python3 <package-root>/scripts/ticketctl.py sprint status --root .
-python3 <package-root>/scripts/ticketctl.py sprint close --root . --summary "<summary>" --carryover T-0004
+python3 <package-root>/scripts/ticketctl.py sprint close --root . --summary "<summary>" --carryover T-0004 --carryover-note "Awaiting review"
 ```
 
 ## Rules

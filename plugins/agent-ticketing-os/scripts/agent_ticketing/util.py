@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,11 +37,14 @@ def load_json(path: Path, default: Any) -> Any:
 
 def atomic_write(path: Path, content: str) -> bool:
     """Write only changed content and replace the destination atomically."""
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        raise ValueError(f"Refusing symbolic-link destination {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.read_text(encoding="utf-8") == content:
         return False
+    remember(path)
     target_mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
-    handle = tempfile.NamedTemporaryFile(
+    handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below before atomic replace
         mode="w",
         encoding="utf-8",
         dir=path.parent,
@@ -79,3 +84,37 @@ def is_placeholder(value: str, markers: list[str]) -> bool:
 def latest_timestamp(values: list[str], fallback: str) -> str:
     candidates = [value for value in values if value]
     return max(candidates) if candidates else fallback
+
+
+# All writes during one locked operation share a rollback journal. Canonical
+# files are restored on an exception, including failures rebuilding views.
+
+_journal = ContextVar("ticket_writes", default=None)
+
+
+def remember(path):
+    journal = _journal.get()
+    if journal is not None and path not in journal:
+        journal[path] = path.read_bytes() if path.exists() else None
+
+
+def remove_file(path):
+    remember(path)
+    path.unlink()
+
+
+@contextmanager
+def transaction():
+    changes = {}
+    token = _journal.set(changes)
+    try:
+        yield
+    except BaseException:
+        for path, old in reversed(list(changes.items())):
+            if old is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, old.decode("utf-8"))
+        raise
+    finally:
+        _journal.reset(token)

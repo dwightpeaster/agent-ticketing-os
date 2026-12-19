@@ -1,6 +1,6 @@
 interface:
   display_name: "Agent Ticketing Tracker"
-  short_description: "Configure optional external tracker guidance"
+  short_description: "Reconcile Linear and linked project issues"
   default_prompt: "Use $agent-ticketing-tracker to configure or reconcile this repository's external tracker guidance."
 
 policy:

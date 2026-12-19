@@ -1,12 +1,14 @@
 # Design Ticket Template
 
-## User And Problem
+## Context
+
+### User And Problem
 
 - User or audience:
 - Workflow or decision being improved:
 - Current friction:
 
-## Constraints
+### Constraints
 
 - Existing design system:
 - Responsive behavior:
@@ -19,3 +21,7 @@
 - [ ] Important states and screen sizes are covered.
 - [ ] Accessibility and content behavior are explicit.
 - [ ] Validation includes a visual comparison or review.
+
+## Validation Plan
+
+- Required check and expected result:

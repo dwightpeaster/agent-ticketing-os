@@ -6,7 +6,7 @@
 - Evidence:
 - Affected tooling or workflows:
 
-## Target State
+### Target State
 
 - What becomes easier, safer, faster, or clearer:
 - What must not change:
@@ -18,7 +18,11 @@
 - [ ] Setup or command documentation is current.
 - [ ] Validation proves the repository remains usable.
 
-## Risk And Rollback
+### Risk And Rollback
 
 - Risk:
 - Rollback:
+
+## Validation Plan
+
+- Required check and expected result:

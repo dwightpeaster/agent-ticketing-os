@@ -23,11 +23,11 @@ Promote a ticket to `ready` only when it has a concrete outcome, observable acce
 
 ## Completion
 
-Before `done`, record what changed, what validation ran, its result, remaining risk, and follow-up work. Do not claim validation that did not run. Use a skipped result with a reason when a check is unavailable.
+Before `done`, record what changed, what validation ran, its result, remaining risk, and follow-up work. Do not claim validation that did not run. Use a skipped result with a reason when a check is unavailable. Current results are tracked per check. A later failure blocks guarded closure. Reopening and changing requirements invalidate prior evidence. Recorded Git source fingerprints exclude ticket churn and ignored files.
 
 ## Next Work
 
-`context --next` returns the working packet for the highest-priority `ready` ticket whose dependencies are all `done`. The shorter legacy `next` command returns the same selection as a one-line summary. Generated boards and sprint reports place other ready tickets under Waiting On Dependencies. Inbox and backlog triage are separate activities.
+`context --next` returns the working packet for the highest-ranked available `ready` ticket. Prefer complete requirements, active sprint work, higher priority and more directly unblocked work, in that order. Use `recommend` for the details and `--sprint` for strict sprint scope. The shorter legacy `next` command returns the same selection as a one-line summary. Generated boards and sprint reports place other ready tickets under Waiting On Dependencies. Inbox and backlog triage are separate activities.
 
 ## Handoff
 

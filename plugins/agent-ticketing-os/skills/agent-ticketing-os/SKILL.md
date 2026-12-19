@@ -5,7 +5,7 @@ description: Install, upgrade, or repair Agent Ticketing OS in a repository with
 
 # Agent Ticketing OS
 
-Install the complete default system without an interview unless the user asks to customize it:
+For inspection only, run `doctor` or `install --dry-run --json` without changing anything. For authorized setup, preview the target. Resolve file conflicts before installing. Use this checkout's bundled engine.
 
 ```bash
 python3 <package-root>/scripts/ticketctl.py install --root .

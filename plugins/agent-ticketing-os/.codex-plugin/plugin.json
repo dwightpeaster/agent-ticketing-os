@@ -1,7 +1,7 @@
 {
   "name": "agent-ticketing-os",
   "version": "0.4.0",
-  "description": "Agent Ticketing OS: canonical Markdown tickets plus concise, installable agent workflows.",
+  "description": "Local Markdown tickets, Linear reconciliation, validation and handoffs.",
   "author": {
     "name": "Dwight Peaster"
   },
@@ -16,8 +16,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Agent Ticketing OS",
-    "shortDescription": "Markdown ticketing and agent workflows",
-    "longDescription": "Install or safely upgrade canonical Markdown tickets, generated boards, branch and commit workflows, validation, handoffs, sprints, and optional external tracker guidance with one command.",
+    "shortDescription": "Local tickets, Linear and handoffs",
+    "longDescription": "Choose ready work, reconcile Linear issues, verify changes and resume from a saved handoff.",
     "developerName": "Dwight Peaster",
     "category": "Productivity",
     "capabilities": [
@@ -26,8 +26,8 @@
     ],
     "defaultPrompt": [
       "$agent-ticketing-os",
-      "Create a ticket for the failing login flow.",
-      "Review whether the active ticket is ready to close."
+      "Show my current Linear-linked work and blockers.",
+      "Review evidence and prepare a handoff."
     ],
     "brandColor": "#2563EB"
   }

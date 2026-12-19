@@ -21,3 +21,5 @@ A sprint is an optional, time-bounded selection of actionable tickets around one
 - Carryover tickets must already belong to the sprint.
 - Record why unfinished work carries over and what should happen next.
 - Close or update individual tickets before closing the sprint record.
+
+Use `sprint status --json` for live status and suggested carryover. Use `context --next --sprint` for strict membership. Guarded close requires all unfinished tickets and a carryover note.

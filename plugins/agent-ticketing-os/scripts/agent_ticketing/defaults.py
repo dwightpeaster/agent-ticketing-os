@@ -9,7 +9,6 @@ from . import SCHEMA_VERSION, SYSTEM_VERSION
 from .constants import PRIORITIES, STATUSES, TYPES
 from .util import load_json, now
 
-
 IGNORED_AREAS = {
     "node_modules",
     "vendor",
@@ -50,7 +49,23 @@ def detect_repo(root: Path) -> dict[str, Any]:
                 commands.append(f"{runner} {script}" if runner != "yarn" else f"yarn {script}")
     if "pyproject.toml" in files or "setup.py" in files or "requirements.txt" in files:
         kind = "python" if kind == "generic" else "mixed"
-        commands.append("python3 -m pytest")
+        commands.append(
+            "python3 -m pytest"
+            if any(f in files for f in ("pytest.ini", "pyproject.toml", "conftest.py"))
+            else "python3 -m unittest discover -s tests"
+        )
+    elif (root / "tests").is_dir() and any((root / "tests").glob("test*.py")):
+        kind = "python" if kind == "generic" else "mixed"
+        commands.append("python3 -m unittest discover -s tests")
+    for marker, language, command in (
+        ("Package.swift", "swift", "swift test"),
+        ("gradlew", "gradle", "./gradlew test"),
+        ("mvnw", "maven", "./mvnw test"),
+        ("Gemfile", "ruby", "bundle exec rake test"),
+    ):
+        if marker in files:
+            kind = language if kind == "generic" else "mixed"
+            commands.append(command)
     if "Cargo.toml" in files:
         kind = "rust" if kind == "generic" else "mixed"
         commands.extend(["cargo test", "cargo clippy --all-targets --all-features"])
