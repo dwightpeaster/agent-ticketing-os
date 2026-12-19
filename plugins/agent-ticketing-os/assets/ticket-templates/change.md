@@ -13,7 +13,11 @@
 - [ ] Existing dependent workflows remain compatible or are migrated.
 - [ ] Documentation and validation reflect the new behavior.
 
-## Risk And Rollback
+### Risk And Rollback
 
 - Risk:
 - Rollback:
+
+## Validation Plan
+
+- Required check and expected result:

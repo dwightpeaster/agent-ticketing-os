@@ -9,7 +9,6 @@ from typing import Any
 from . import SYSTEM_VERSION
 from .util import atomic_write, load_json, now, write_json
 
-
 ASSET_ROOT = Path(__file__).resolve().parents[2] / "assets"
 MANAGED_START = "<!-- agent-ticketing-os:start -->"
 MANAGED_END = "<!-- agent-ticketing-os:end -->"
@@ -44,7 +43,7 @@ def _managed_instructions() -> str:
     return f"""{MANAGED_START}
 ## Agent Ticketing OS
 
-This repository uses Agent Ticketing OS. Canonical tickets are the source of truth for agent work.
+This repository uses Agent Ticketing OS. Local tickets hold execution detail. Respect the tracker mode in `context` for planning and ownership.
 
 ### Always
 
@@ -69,7 +68,7 @@ This repository uses Agent Ticketing OS. Canonical tickets are the source of tru
 
 ### Handoff
 
-Before final handoff, run the ticket engine's `doctor` command and record the ticket status, outcome, important files, validation results, remaining risks, and next recommended action.
+Before handoff, run `doctor` and `handoff <id>` and record the ticket status, outcome, important files, validation results, remaining risks, and next recommended action.
 {MANAGED_END}"""
 
 
@@ -77,7 +76,7 @@ def _merge_managed_block(path: Path, block: str) -> str:
     if not path.exists():
         return f"# Agent Instructions\n\n{block}\n"
     current = path.read_text(encoding="utf-8")
-    if (MANAGED_START in current) != (MANAGED_END in current):
+    if current.count(MANAGED_START) != current.count(MANAGED_END) or current.count(MANAGED_START) > 1:
         raise OperatingError(f"Refusing to edit {path}: Agent Ticketing OS managed markers are incomplete")
     if MANAGED_START in current and MANAGED_END in current:
         before, remainder = current.split(MANAGED_START, 1)
@@ -93,21 +92,37 @@ def _asset_content(name: str, project: str) -> str:
     return path.read_text(encoding="utf-8").replace("{{PROJECT}}", project).rstrip() + "\n"
 
 
+# Fingerprints of the unmodified 0.4.0 templates. Never rewrite user variants.
+LEGACY_TEMPLATES = {
+    "repo.md": "79080604512d593cf5c97c678273349a09599436cdac92fc851e4a5b03b5b2a9",
+    "change.md": "0189b1f81fa220ac8e8e9cb56069a2d74500a5fa383440ad7dd74b352c0f3642",
+    "research.md": "5a5644b3ff697c9ae8c2f31eee078b630d7ce74c988c94baa65abc3fb8ff14a7",
+    "bug.md": "e9ebd6dec7d48194961c8a54a7ee92a991a3d149bf406c88fa9584a5b5ad9768",
+    "design.md": "7ed65375de013e77900e0ca655c449a43b80d41f625d51368108cc2fbf31902d",
+    "feature.md": "1525fde08d79cfdbbb993227c90e05e5e8fc5e2f2fd8b1d634aaae2106699f33",
+    "security.md": "db383ab90a11a7dbdf504f31ac613304a4875456f163ebc87fe3c41be6cc1fa8",
+}
+
+
 def install_ticket_templates(store: Any) -> dict[str, int]:
     source = ASSET_ROOT / "ticket-templates"
     destination = store.directory / "templates"
     created = 0
     preserved = 0
+    updated = 0
     for asset in sorted(source.glob("*.md")):
         target = destination / asset.name
         if target.is_symlink():
             raise OperatingError(f"Refusing symbolic-link ticket template: {target}")
         if target.exists():
+            if _digest(target.read_text(encoding="utf-8")) == LEGACY_TEMPLATES.get(target.name):
+                updated += int(atomic_write(target, asset.read_text(encoding="utf-8").rstrip() + "\n"))
+                continue
             preserved += 1
             continue
         atomic_write(target, asset.read_text(encoding="utf-8").rstrip() + "\n")
         created += 1
-    return {"created": created, "preserved": preserved}
+    return {"created": created, "updated": updated, "preserved": preserved}
 
 
 def install_operating_docs(store: Any, profile: str = "compact") -> dict[str, Any]:
@@ -149,7 +164,10 @@ def install_operating_docs(store: Any, profile: str = "compact") -> dict[str, An
         else:
             report["preserved"].append(relative)
 
-    block = _managed_instructions()
+    created_docs = sorted(set(marker.get("created_docs", [])) | set(report["created"]))
+    block = _managed_instructions().replace(
+        "docs/agent-workflow", docs_root.relative_to(store.root).as_posix()
+    )
     for name in ("AGENTS.md", "CLAUDE.md"):
         path = store.root / name
         if path.is_symlink():
@@ -176,6 +194,11 @@ def install_operating_docs(store: Any, profile: str = "compact") -> dict[str, An
         marker = {
             "profile": profile,
             "files": new_hashes,
+            "created_docs": created_docs,
+            "created_instructions": sorted(
+                set(marker.get("created_instructions", []))
+                | ({"AGENTS.md", "CLAUDE.md"} & set(report["created"]))
+            ),
             "updated": config.get("updated", marker.get("updated", now())),
         }
         write_json(marker_path, marker)

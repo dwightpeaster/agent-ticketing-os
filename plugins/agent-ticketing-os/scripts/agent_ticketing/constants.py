@@ -11,7 +11,7 @@ STATUSES = [
     "wont_do",
 ]
 
-TYPES = ["feature", "bug", "change", "repo", "research", "design", "security"]
+TYPES = ["feature", "bug", "change", "repo", "research", "design", "security", "testing"]
 PRIORITIES = ["P0", "P1", "P2", "P3", "P4"]
 
 PRIORITY_SCORE = {"P0": 500, "P1": 400, "P2": 300, "P3": 200, "P4": 100}

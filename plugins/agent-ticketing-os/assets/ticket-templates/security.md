@@ -1,8 +1,10 @@
 # Security Ticket Template
 
+## Context
+
 Do not include secrets, active credentials, private customer data, or weaponized exploit detail.
 
-## Boundary And Risk
+### Boundary And Risk
 
 - Asset or trust boundary:
 - Threat or failure mode:

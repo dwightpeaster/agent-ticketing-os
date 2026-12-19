@@ -14,7 +14,7 @@ python3 <package-root>/scripts/ticketctl.py context --root .
 python3 <package-root>/scripts/ticketctl.py doctor --root .
 ```
 
-Use `context <id>` for the relevant ticket. Load only the workflow document for the phase being reviewed; use the full canonical ticket when history or implementation notes are material.
+Use `review <id> --base <branch>` and `handoff <id>` for the relevant ticket. Review the live tracker if configured. Report stale checks and scope drift. Load only the workflow document for the phase being reviewed; use the full canonical ticket when history or implementation notes are material.
 
 Check:
 

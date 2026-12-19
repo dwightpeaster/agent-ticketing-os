@@ -3,17 +3,35 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-from . import SCHEMA_VERSION, SYSTEM_VERSION
-from .defaults import default_config
+from . import SCHEMA_VERSION, SYSTEM_VERSION, coordination, index
 from .constants import CLOSED_STATUSES
-from .model import TicketFormatError, normalize_ticket, parse_ticket, readiness_problems, render_ticket, summary, validate_ticket
-from .util import atomic_write, load_json, now, slugify, write_if_missing, write_json
+from .defaults import default_config
+from .model import (
+    TicketFormatError,
+    normalize_ticket,
+    readiness_problems,
+    render_ticket,
+    summary,
+    validate_ticket,
+)
+from .util import (
+    atomic_write,
+    load_json,
+    now,
+    slugify,
+    transaction,
+    write_if_missing,
+    write_json,
+)
 
 
 class StoreError(RuntimeError):
@@ -22,6 +40,8 @@ class StoreError(RuntimeError):
 
 class TicketStore:
     def __init__(self, root: Path):
+        self.advisory = False
+        self._tickets = None
         self.root = root.expanduser().resolve()
         self.directory = self.root / ".tickets"
         self.config_path = self.directory / "config.json"
@@ -30,6 +50,20 @@ class TicketStore:
 
     def ensure_initialized(self) -> None:
         self._ensure_local_directory(self.directory, ".tickets")
+        for name in (
+            "sprints",
+            "templates",
+            "backups",
+            "reports",
+            "trackers",
+            "agent-ticketing-local",
+            "REGISTRY.json",
+            "views.json",
+            "operating.json",
+            "sprints/current.json",
+        ):
+            if (self.directory / name).is_symlink():
+                raise StoreError(f"Refusing symbolic-link .tickets/{name}")
         if self.config_path.is_symlink():
             raise StoreError("Refusing symbolic-link ticket configuration: .tickets/config.json")
         if not self.config_path.exists():
@@ -47,29 +81,19 @@ class TicketStore:
     def lock(self) -> Iterator[None]:
         self._ensure_local_directory(self.directory, ".tickets")
         self.directory.mkdir(parents=True, exist_ok=True)
-        lock_path = self.directory / ".lock"
-        with lock_path.open("a+", encoding="utf-8") as handle:
-            try:
-                import fcntl
-            except ImportError:
-                import msvcrt
-
-                if lock_path.stat().st_size == 0:
-                    handle.write("0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        shared = coordination.shared(self.root)
+        with (
+            coordination.exclusive(shared / "lock"),
+            coordination.exclusive(self.directory / ".lock"),
+            transaction(),
+        ):
+            self._tickets = None
+            if self.config_path.exists():
+                self.load_config()
+                # Legacy installations did not carry file hashes. Preserve
+                # changed generated documents before adopting them.
+                self.repair = not (self.directory / "views.json").exists()
+            yield
 
     def load_config(self) -> dict[str, Any]:
         self.ensure_initialized()
@@ -86,10 +110,23 @@ class TicketStore:
     def initialize(self, profile: str = "standard") -> dict[str, Any]:
         if self.config_path.exists():
             raise StoreError(".tickets/config.json already exists; run install to upgrade or repair it.")
+        for name in (
+            "REGISTRY.json",
+            "views.json",
+            "operating.json",
+            "BOARD.md",
+            "BACKLOG.md",
+            "CHANGELOG.md",
+            "reports/current-sprint.md",
+        ):
+            if (self.directory / name).exists():
+                raise StoreError(
+                    f"Existing .tickets/{name} without configuration. Restore config or move it first."
+                )
         self.root.mkdir(parents=True, exist_ok=True)
         for relative in ("tickets", "reports", "sprints", "trackers", "backups"):
             (self.directory / relative).mkdir(parents=True, exist_ok=True)
-        write_if_missing(self.directory / ".gitignore", ".lock\n.*.tmp\nbackups/\n")
+        write_if_missing(self.directory / ".gitignore", ".lock\n.*.tmp\nbackups/\nagent-ticketing-local/\n")
         config = default_config(self.root, profile)
         write_json(self.config_path, config)
         self.render_all()
@@ -118,12 +155,36 @@ class TicketStore:
         return [path for path in candidates if path.is_file()]
 
     def load_tickets(self) -> list[dict[str, Any]]:
+        if self._tickets is not None:
+            return self._tickets
         tickets: list[dict[str, Any]] = []
         seen: set[str] = set()
         errors: list[str] = []
-        for path in self.ticket_paths():
+        from .model import parse_text
+
+        cache = index.read_cache(self) if self.advisory else {}
+        if not self.ticket_directory.exists():
+            self._tickets = []
+            return self._tickets
+        self._ensure_local_directory(self.ticket_directory, ".tickets/tickets")
+        with os.scandir(self.ticket_directory) as items:
+            entries = sorted(
+                (item for item in items if item.name.endswith(".md")), key=lambda item: item.name
+            )
+        for entry in entries:
+            if entry.is_symlink():
+                raise StoreError(f"Refusing symbolic-link ticket files: {entry.name}")
+            if not entry.is_file():
+                continue
+            path = self.ticket_directory / entry.name
             try:
-                ticket, _legacy = parse_ticket(path)
+                stat = entry.stat()
+                ticket = index.cached(cache, path, stat)
+                if ticket is None:
+                    raw = path.read_bytes()
+                    ticket, _legacy = parse_text(raw.decode("utf-8"))
+                    ticket["_hash"] = hashlib.sha256(raw).hexdigest()
+                ticket["_signature"] = index.signature(stat)
             except TicketFormatError as exc:
                 errors.append(f"{path.relative_to(self.root)}: {exc}")
                 continue
@@ -136,12 +197,26 @@ class TicketStore:
             tickets.append(ticket)
         if errors:
             raise StoreError("Invalid ticket state:\n- " + "\n- ".join(errors))
+        self._tickets = tickets
         return tickets
 
     def find(self, ticket_id: str, tickets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        for ticket in tickets if tickets is not None else self.load_tickets():
-            if ticket.get("id") == ticket_id:
+        rows = tickets if tickets is not None else self.load_tickets()
+        matches = []
+        provider, sep, value = ticket_id.partition(":")
+        for ticket in rows:
+            if ticket.get("id") == ticket_id or ticket.get("uid") == ticket_id:
                 return ticket
+            for key in ("external_ids", "external_uuid"):
+                for source, external in ticket.get(key, {}).items():
+                    if (not sep or source == provider) and str(external).casefold() == (
+                        value if sep else ticket_id
+                    ).casefold():
+                        matches.append(ticket)
+        if len({t["id"] for t in matches}) > 1:
+            raise StoreError(f"Ambiguous id {ticket_id}. Use provider:id")
+        if matches:
+            return matches[0]
         raise StoreError(f"Ticket not found: {ticket_id}")
 
     def next_id(self, config: dict[str, Any], tickets: list[dict[str, Any]]) -> str:
@@ -150,13 +225,14 @@ class TicketStore:
         numbers = [int(match.group(1)) for ticket in tickets if (match := pattern.match(str(ticket.get("id", ""))))]
         return f"{prefix}-{(max(numbers, default=0) + 1):04d}"
 
-    def create(self, fields: dict[str, Any]) -> dict[str, Any]:
+    def create(self, fields: dict[str, Any], *, render=True) -> dict[str, Any]:
         config = self.load_config()
         tickets = self.load_tickets()
         created = now()
         ticket = normalize_ticket(
             {
-                "id": self.next_id(config, tickets),
+                "uid": str(uuid.uuid4()),
+                "id": coordination.reserve(self.root, self.next_id(config, tickets)),
                 "title": fields["title"].strip(),
                 "type": fields.get("type", "feature"),
                 "status": fields.get("status") or config["ticketing"].get("default_status", "inbox"),
@@ -170,7 +246,8 @@ class TicketStore:
                 "depends_on": fields.get("depends_on", []),
                 "blocks": fields.get("blocks", []),
                 "source": fields.get("source") or "agent",
-                "external_ids": {},
+                "external_ids": fields.get("external_ids", {}),
+                **{key: fields[key] for key in ("files", "rollback") if fields.get(key)},
                 "created": created,
                 "updated": created,
                 "body": {
@@ -197,8 +274,31 @@ class TicketStore:
             raise StoreError("Cannot create ticket:\n- " + "\n- ".join(errors))
         path = self.ticket_directory / f"{ticket['id']}-{slugify(ticket['title'])}.md"
         ticket["_path"] = path
-        atomic_write(path, render_ticket(ticket))
-        self.render_all()
+        from .graph import dependency_errors
+
+        tickets.append(ticket)
+        by_id = {item["id"]: item for item in tickets}
+        changed = {}
+        for key, reverse in (("depends_on", "blocks"), ("blocks", "depends_on")):
+            for other in ticket[key]:
+                if other not in by_id:
+                    raise StoreError(f"Missing dependency {other}")
+                peer = by_id[other]
+                if ticket["id"] not in peer[reverse]:
+                    peer[reverse].append(ticket["id"])
+                    peer["updated"] = created
+                    peer["activity"].append(f"{created} linked with {ticket['id']}.")
+                    changed[other] = peer
+        errors = dependency_errors(tickets)
+        if errors:
+            raise StoreError("; ".join(errors))
+        if path.exists():
+            raise StoreError(f"Ticket file already exists: {path.name}")
+        for peer in changed.values():
+            self.save_ticket(peer)
+        self.save_ticket(ticket)
+        if render:
+            self.render_all()
         return ticket
 
     def save_ticket(self, ticket: dict[str, Any]) -> bool:
@@ -210,7 +310,22 @@ class TicketStore:
         errors = validate_ticket(ticket)
         if errors:
             raise StoreError("Cannot save ticket:\n- " + "\n- ".join(errors))
-        return atomic_write(path, render_ticket(ticket))
+        from .model import check_roundtrip
+
+        text = render_ticket(ticket)
+        check_roundtrip(ticket, text)
+        from .model import parse_text
+
+        normalized, _ = parse_text(text)
+        ticket.update(normalized)
+        if ticket.get("_hash") and (
+            not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != ticket["_hash"]
+        ):
+            raise StoreError(f"Concurrent Markdown change to {path.name}. Reload first.")
+        ticket["_hash"] = hashlib.sha256(text.encode()).hexdigest()
+        changed = atomic_write(path, text)
+        ticket["_signature"] = index.signature(path.stat())
+        return changed
 
     def render_all(self) -> dict[str, int]:
         from .render import render_views
@@ -218,6 +333,8 @@ class TicketStore:
         if self.registry_path.is_symlink():
             raise StoreError("Refusing symbolic-link generated registry: .tickets/REGISTRY.json")
         config = self.load_config()
+        if int(config.get("schema_version", 1)) != SCHEMA_VERSION:
+            raise StoreError("Upgrade legacy tickets with install before editing")
         tickets = self.load_tickets()
         changed = render_views(self, config, tickets)
         registry = {
@@ -235,6 +352,7 @@ class TicketStore:
         }
         if write_json(self.registry_path, registry):
             changed["registry"] = 1
+        index.refresh(self, tickets)
         return changed
 
     def _backup_v1(self) -> Path:
@@ -244,11 +362,14 @@ class TicketStore:
         while backup.exists():
             backup = self.directory / "backups" / f"schema-v1-{stamp}-{counter}"
             counter += 1
+        self._ensure_local_directory(self.directory / "backups", ".tickets/backups")
         backup.mkdir(parents=True)
         for path in (self.config_path, self.registry_path):
             if path.exists():
                 shutil.copy2(path, backup / path.name)
         if self.ticket_directory.exists():
+            if any(p.is_symlink() for p in self.ticket_directory.rglob("*")):
+                raise StoreError("Refusing symbolic links in migration backup")
             shutil.copytree(self.ticket_directory, backup / "tickets")
         return backup
 
@@ -272,12 +393,7 @@ class TicketStore:
             return report
         if old_version > SCHEMA_VERSION:
             raise StoreError(f"Cannot downgrade schema {old_version} to {SCHEMA_VERSION}.")
-        if dry_run:
-            report["status"] = "dry-run"
-            return report
-
-        write_if_missing(self.directory / ".gitignore", ".lock\n.*.tmp\nbackups/\n")
-        backup = self._backup_v1()
+        backup = self.directory / "backups"
         legacy_registry = load_json(self.registry_path, {"tickets": []})
         registry_by_id = {
             str(item.get("id")): item
@@ -288,11 +404,13 @@ class TicketStore:
         seen: set[str] = set()
         for path in self.ticket_paths():
             try:
-                ticket, _legacy = parse_ticket(path)
+                from .model import parse_text
+
+                ticket, _legacy = parse_text(path.read_text(encoding="utf-8"), migrating=True)
             except TicketFormatError as exc:
                 raise StoreError(
                     f"Cannot migrate {path.relative_to(self.root)} safely: {exc}. "
-                    f"The schema-1 backup is available at {backup.relative_to(self.root)}."
+                    "No migration changes were applied."
                 ) from exc
             ticket["_path"] = path
             migrated.append(ticket)
@@ -306,12 +424,38 @@ class TicketStore:
             ticket["_path"] = path
             migrated.append(ticket)
 
+        problems = [error for item in migrated for error in validate_ticket(item)]
+        if len(registry_by_id) != len(legacy_registry.get("tickets", [])):
+            problems.append("duplicate or invalid registry identity")
+        for key in ("id", "_path"):
+            if len({item[key] for item in migrated}) != len(migrated):
+                problems.append(f"duplicate {key} in migration")
+        from .graph import dependency_errors
+
+        by_id = {item["id"]: item for item in migrated}
+        for item in migrated:
+            for key, reverse in (("depends_on", "blocks"), ("blocks", "depends_on")):
+                for target in item[key]:
+                    if target in by_id and item["id"] not in by_id[target][reverse]:
+                        by_id[target][reverse].append(item["id"])
+        problems.extend(dependency_errors(migrated))
+        if problems:
+            raise StoreError("Migration blocked: " + "; ".join(problems))
+        report["tickets"] = len(migrated)
+        if dry_run:
+            report["status"] = "dry-run"
+            return report
+        backup = self._backup_v1()
+        self.repair = True
         old_profile = str(old_config.get("project", {}).get("profile", "generic"))
         profile = "guarded" if old_profile == "strict" or old_config.get("ticketing", {}).get("layout") == "split-board" else "standard"
         base_config = default_config(self.root, profile)
         config = default_config(self.root, profile)
+        for key, value in old_config.items():
+            if key not in config and key != "sync":
+                config[key] = value
         config["created"] = old_config.get("created", legacy_registry.get("created", config["created"]))
-        for section in ("project", "ticketing", "validation"):
+        for section in ("project", "ticketing", "validation", "trackers"):
             if isinstance(old_config.get(section), dict):
                 config[section].update(old_config[section])
         config["project"].pop("profile", None)
@@ -322,9 +466,30 @@ class TicketStore:
         if config["project"].get("mission") in legacy_missions:
             config["project"]["mission"] = base_config["project"]["mission"]
         legacy_area_sets = {
-            tuple(["app", "components", "api", "data", "tests", "docs", "repo"]),
-            tuple(["dashboard", "customers", "leads", "calls", "inventory", "navigation", "components", "hooks", "types", "repo"]),
-            tuple(["backend", "mobile", "dashboard", "public", "notifications", "security", "deployment", "docs", "repo"]),
+            ("app", "components", "api", "data", "tests", "docs", "repo"),
+            (
+                "dashboard",
+                "customers",
+                "leads",
+                "calls",
+                "inventory",
+                "navigation",
+                "components",
+                "hooks",
+                "types",
+                "repo",
+            ),
+            (
+                "backend",
+                "mobile",
+                "dashboard",
+                "public",
+                "notifications",
+                "security",
+                "deployment",
+                "docs",
+                "repo",
+            ),
         }
         if tuple(config["ticketing"].get("areas", [])) in legacy_area_sets:
             config["ticketing"]["areas"] = base_config["ticketing"]["areas"]
@@ -349,8 +514,15 @@ class TicketStore:
                 if not isinstance(legacy, dict):
                     continue
                 config["trackers"][provider] = {
+                    **{
+                        k: legacy[k]
+                        for k in ("team", "labels", "work_lanes", "changelog_title")
+                        if legacy.get(k)
+                    },
                     "provider": provider,
-                    "mode": mode_map.get(str(legacy.get("mode", "hybrid")), str(legacy.get("mode", "hybrid"))),
+                    "mode": mode_map.get(
+                        str(legacy.get("mode", "hybrid")), str(legacy.get("mode", "hybrid"))
+                    ),
                     "external_project": legacy.get("external_project", legacy.get("project", "")),
                     "connector": legacy.get("mcp_server", provider),
                     "enabled": bool(legacy.get("enabled", True)),
@@ -363,7 +535,7 @@ class TicketStore:
             "migrated_at": config["updated"],
         }
         write_json(self.config_path, config)
-        write_if_missing(self.directory / ".gitignore", ".lock\n.*.tmp\nbackups/\n")
+        write_if_missing(self.directory / ".gitignore", ".lock\n.*.tmp\nbackups/\nagent-ticketing-local/\n")
         for ticket in migrated:
             self.save_ticket(ticket)
         self.render_all()

@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import evidence as proof
 from .constants import BODY_SECTIONS, PLACEHOLDER_MARKERS, PRIORITIES, STATUSES, TYPES
 from .util import csv_items, is_placeholder
 
@@ -45,11 +46,26 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
 
 def _parse_sections(body_text: str) -> dict[str, Any]:
     section_lookup = {heading: key for key, heading in BODY_SECTIONS}
-    matches = list(re.finditer(r"(?m)^## ([^\n]+)\s*$", body_text))
+    # Only parse headings outside fenced examples.
+    matches = []
+    fence = None
+    for match in re.finditer(r"(?m)^(?: {0,3}(`{3,}|~{3,})([^\n]*)|## ([^\n]+))$", body_text):
+        marker, tail, _title = match.groups()
+        if marker:
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not tail.strip():
+                fence = None
+        elif not fence:
+            matches.append(match)
+    if fence:
+        raise TicketFormatError("unclosed code fence in ticket")
     sections: dict[str, Any] = {}
     for index, match in enumerate(matches):
-        heading = match.group(1).strip()
+        heading = match.group(3).strip()
         key = section_lookup.get(heading)
+        if key in sections:
+            raise TicketFormatError(f"duplicate section '{heading}'")
         if not key:
             raise TicketFormatError(
                 f"unsupported level-two section '{heading}'; use a level-three subsection inside a canonical section"
@@ -105,7 +121,28 @@ def normalize_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_ticket(path: Path) -> tuple[dict[str, Any], bool]:
-    metadata, body_text, legacy = _parse_frontmatter(path.read_text(encoding="utf-8"))
+    return parse_text(path.read_text(encoding="utf-8"))
+
+
+def parse_text(text, *, migrating=False):
+    metadata, body_text, legacy = _parse_frontmatter(text)
+    if migrating:
+        # Older shipped templates used these level-two subsections.
+        body_text = re.sub(
+            r"(?m)^## (Expected Behavior|Actual Behavior|Reproduction Steps|Impact|Suspected Area|Summary|Reproduction|Scope|Risk And Rollback|Target State|Constraints|Boundary And Risk|User And Problem|Research Question|Options|Recommendation|Sources To Inspect|Decision Needed)$",
+            r"### \1",
+            body_text,
+        )
+        first = re.search(r"(?m)^## ", body_text)
+        preamble = body_text[: first.start()] if first else body_text
+        loose = re.sub(r"(?m)^# [^\n]+\n?", "", preamble, count=1).strip()
+        if loose:
+            if re.search(r"(?m)^## Context$", body_text):
+                body_text = re.sub(
+                    r"(?m)^## Context$", lambda _: "## Context\n" + loose, body_text, count=1
+                )
+            else:
+                body_text = "## Context\n" + loose + "\n" + body_text[len(preamble) :]
     sections = _parse_sections(body_text)
     title_match = re.search(r"(?m)^#\s+(?:[A-Z]+-\d+:\s*)?(.+?)\s*$", body_text)
     if not metadata.get("title") and title_match:
@@ -136,7 +173,37 @@ def metadata_for(ticket: dict[str, Any]) -> dict[str, Any]:
     for key, default in (("owner", "agent"), ("risk", "medium"), ("source", "agent")):
         if ticket.get(key) not in {None, "", default}:
             metadata[key] = ticket[key]
+    # Preserve additional repository-specific metadata during edits.
+    for key, value in ticket.items():
+        if key not in {
+            *required,
+            "labels",
+            "depends_on",
+            "blocks",
+            "external_ids",
+            "activity",
+            "body",
+            "_path",
+            "_hash",
+            "_signature",
+            "file",
+            "severity",
+            "estimate",
+            "owner",
+            "risk",
+            "source",
+        }:
+            metadata[key] = value
     return metadata
+
+
+def check_roundtrip(ticket, text):
+    _, body, _ = _parse_frontmatter(text)
+    parsed = _parse_sections(body)
+    for key, heading in BODY_SECTIONS:
+        original = ticket["activity"] if key == "activity" else str(ticket["body"][key]).strip()
+        if parsed.get(key) != original:
+            raise TicketFormatError(f"Cannot preserve {heading}. Use ### for nested headings.")
 
 
 def render_ticket(ticket: dict[str, Any]) -> str:
@@ -178,6 +245,23 @@ def validate_ticket(ticket: dict[str, Any]) -> list[str]:
         errors.append(f"{ticket_id}: area is required")
     elif "\n" in str(ticket.get("area")):
         errors.append(f"{ticket_id}: area must be one line")
+    for key in ("created", "updated"):
+        if not isinstance(ticket.get(key), str) or not ticket.get(key):
+            errors.append(f"{ticket_id}: missing {key}")
+    for key in ("files", "related"):
+        if not isinstance(ticket.get(key, []), list) or not all(
+            isinstance(v, str) for v in ticket.get(key, [])
+        ):
+            errors.append(f"{ticket_id}: invalid {key}")
+    checks = ticket.get("checks", [])
+    if not isinstance(checks, list) or any(
+        not isinstance(c, dict)
+        or not c.get("command")
+        or c.get("result") not in ("passed", "failed", "skipped")
+        or (c.get("result") == "skipped" and not c.get("notes"))
+        for c in checks
+    ):
+        errors.append(f"{ticket_id}: invalid validation records")
     return errors
 
 
@@ -188,6 +272,17 @@ def readiness_problems(ticket: dict[str, Any]) -> list[str]:
         value = str(body.get(key, ""))
         if is_placeholder(value, PLACEHOLDER_MARKERS[key]):
             problems.append(f"{key.replace('_', ' ')} is missing or still a placeholder")
+    for key in ("context", "acceptance", "validation"):
+        if str(body.get(key, "")).strip().lower() in {
+            "works",
+            "done",
+            "test",
+            "run tests",
+            "problem",
+            "fix",
+            "ok",
+        }:
+            problems.append(f"{key} needs specifics")
     if not str(ticket.get("area", "")).strip():
         problems.append("area is missing")
     return problems
@@ -201,12 +296,22 @@ def closure_problems(ticket: dict[str, Any]) -> list[str]:
     evidence = str(ticket.get("body", {}).get("evidence", ""))
     if is_placeholder(evidence, PLACEHOLDER_MARKERS["evidence"]):
         problems.append("validation evidence is missing")
-    elif "[PASSED]" not in evidence and "[SKIPPED]" not in evidence:
+    if ticket.get("risk") == "high" and not str(ticket.get("rollback", "")).strip():
+        problems.append("high risk work requires a rollback plan")
+    checks = proof.current(ticket)
+    if not any(c["result"] in {"passed", "skipped"} for c in checks.values()):
         problems.append("validation has no passed result or documented skip")
+    problems.extend(f"failed check: {key}" for key, c in checks.items() if c["result"] == "failed")
+    if any(c.get("criteria") for c in checks.values()):
+        problems.extend(
+            f"criterion {row['id']} has no evidence" for row in proof.matrix(ticket) if not row["results"]
+        )
     return problems
 
 
 def summary(ticket: dict[str, Any], relative_path: str) -> dict[str, Any]:
     data = metadata_for(ticket)
+    for key in ("checks", "checkpoint", "tracker_checkpoint"):
+        data.pop(key, None)
     data["file"] = relative_path
     return data

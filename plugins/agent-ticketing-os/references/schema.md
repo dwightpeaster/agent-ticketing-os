@@ -32,3 +32,15 @@ Unknown newer schemas must be refused rather than guessed at.
 - Never reuse a closed ticket id.
 - Dependencies must point to existing tickets and must not form cycles.
 - An actionable dependency is satisfied only when the dependency ticket is `done`.
+
+## Local build extensions
+
+Ticket files can carry scope paths, rollback, external UUIDs, tracker observations, per-check evidence and a handoff checkpoint. The older 0.4.0 engine may drop these keys. Do not alternate writers during the trial.
+
+`.tickets/views.json` stores generated file fingerprints. `.tickets/operating.json` stores guide ownership. Generated registry entries omit detailed validation and checkpoint bodies. Git repositories cache parsed data in their common Git directory for advisory reads. Writes and health checks always read Markdown. Shared claims and ticket counters live in the common Git directory or, outside Git, in the ignored local coordination folder.
+
+Install previews simulate the actual installer using copies of managed inputs. A schema-1 migration validates the combined set before changing the schema and saves the old configuration, registry and tickets. A failed command rolls back its journaled file writes. This does not guarantee crash recovery across power loss. Keep repository backups.
+
+Use `###` headings inside canonical sections. Duplicate sections and unsupported headings are rejected before CLI writes. To restore a malformed file, use `ticketctl recover T-0001-name.md --from-file corrected.md` and inspect the preview. Add `--apply` to preserve the damaged file under backups and install the corrected copy. Never use a stale registry as a replacement for the ticket body.
+
+New tickets also receive a stable UUID in `uid`. The readable ticket number remains the primary reference in dependency links. Use the UUID for unambiguous lookup or imports. Independently created clones can still need manual reconciliation of equal display numbers.

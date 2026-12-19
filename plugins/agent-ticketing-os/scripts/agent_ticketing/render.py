@@ -6,20 +6,13 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .constants import ACTIVE_STATUSES, DISPLAY_STATUS, PRIORITY_SCORE, STATUSES
+from .constants import DISPLAY_STATUS, PRIORITY_SCORE, STATUSES
+from .graph import unresolved as _unresolved_dependencies
 from .util import atomic_write, latest_timestamp, load_json, write_if_missing
 
 
 def sort_key(ticket: dict[str, Any]) -> tuple[int, str]:
     return (-PRIORITY_SCORE.get(str(ticket.get("priority", "P4")), 0), str(ticket.get("id", "")))
-
-
-def _unresolved_dependencies(ticket: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[str]:
-    return [
-        dependency
-        for dependency in ticket.get("depends_on", [])
-        if dependency not in by_id or by_id[dependency].get("status") != "done"
-    ]
 
 
 def ticket_line(
@@ -33,9 +26,11 @@ def ticket_line(
     labels = ", ".join(ticket.get("labels", []))
     label_text = f" · {labels}" if labels else ""
     waiting_text = f" · waiting on {', '.join(waiting_on)}" if waiting_on else ""
+    owner = f" · {ticket['owner']}" if ticket.get("owner") not in (None, "agent") else ""
+    external = "".join(f" · {value}" for value in ticket.get("external_ids", {}).values())
     return (
         f"- [{ticket['id']}]({relative}) — {status}{ticket['priority']} · "
-        f"{ticket['type']} · {ticket['area']} — {ticket['title']}{label_text}{waiting_text}"
+        f"{ticket['type']} · {ticket['area']} — {ticket['title']}{label_text}{waiting_text}{owner}{external}"
     )
 
 
@@ -158,33 +153,68 @@ Record durable product, architecture, workflow, and release decisions here. Do n
 """
 
 
-def render_views(store: Any, config: dict[str, Any], tickets: list[dict[str, Any]]) -> dict[str, int]:
-    changed: dict[str, int] = {}
+def view_contents(store, config, tickets):
     backlog_path = store.directory / "BACKLOG.md"
     board_path = store.directory / "BOARD.md"
     changelog_path = store.directory / "CHANGELOG.md"
     sprint_report_path = store.directory / "reports" / "current-sprint.md"
     outputs = {
         backlog_path: _grouped_view(store, "Backlog", config, tickets, STATUSES, backlog_path),
-        board_path: _grouped_view(store, "Board", config, tickets, ["review", "blocked", "in_progress", "ready"], board_path),
+        board_path: _grouped_view(
+            store, "Board", config, tickets, ["review", "blocked", "in_progress", "ready"], board_path
+        ),
         changelog_path: _changelog(store, config, tickets),
         sprint_report_path: _sprint_report(store, config, tickets, sprint_report_path),
     }
-    for path, content in outputs.items():
-        if atomic_write(path, content):
-            changed[str(path.relative_to(store.root))] = 1
-    write_if_missing(store.directory / "DECISIONS.md", _decisions_template(config["project"]["name"]))
-
     if config.get("ticketing", {}).get("layout") == "split-board":
         working_path = store.root / "tickets.md"
         deferred_path = store.root / "docs" / "tickets" / "BACKLOG.md"
         completed_path = store.root / "docs" / "tickets" / "COMPLETED.md"
         split = {
-            working_path: _grouped_view(store, f"{config['project']['name']} Working Tickets", config, tickets, ["review", "blocked", "in_progress", "ready"], working_path),
-            deferred_path: _grouped_view(store, "Deferred Tickets", config, tickets, ["inbox", "backlog"], deferred_path),
-            completed_path: _grouped_view(store, "Completed Tickets", config, tickets, ["done", "wont_do"], completed_path),
+            working_path: _grouped_view(
+                store,
+                f"{config['project']['name']} Working Tickets",
+                config,
+                tickets,
+                ["review", "blocked", "in_progress", "ready"],
+                working_path,
+            ),
+            deferred_path: _grouped_view(
+                store, "Deferred Tickets", config, tickets, ["inbox", "backlog"], deferred_path
+            ),
+            completed_path: _grouped_view(
+                store, "Completed Tickets", config, tickets, ["done", "wont_do"], completed_path
+            ),
         }
-        for path, content in split.items():
-            if atomic_write(path, content):
-                changed[str(path.relative_to(store.root))] = 1
+        outputs.update(split)
+    return outputs
+
+
+def render_views(store, config, tickets):
+    from .installation import digest
+    from .util import write_json
+
+    outputs = view_contents(store, config, tickets)
+    manifest = store.directory / "views.json"
+    owned = load_json(manifest, {})
+    changed = {}
+    for path, content in outputs.items():
+        rel = str(path.relative_to(store.root))
+        if path.is_symlink():
+            raise ValueError(f"Refusing symbolic-link view {rel}")
+        if path.exists():
+            old = path.read_text(encoding="utf-8")
+            if old != content and owned.get(rel) != digest(old):
+                if not getattr(store, "repair", False):
+                    raise ValueError(
+                        f"Unmanaged or edited view {rel}. Preserve or move it before rendering. "
+                        "doctor --repair backs up conflicting views before replacement."
+                    )
+                backup = store.directory / "backups" / "views" / digest(old) / rel
+                atomic_write(backup, old)
+        if atomic_write(path, content):
+            changed[rel] = 1
+        owned[rel] = digest(content)
+    write_json(manifest, owned)
+    write_if_missing(store.directory / "DECISIONS.md", _decisions_template(config["project"]["name"]))
     return changed

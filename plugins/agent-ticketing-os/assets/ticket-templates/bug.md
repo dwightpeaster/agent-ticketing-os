@@ -8,7 +8,7 @@
 - Environment:
 - Regression status:
 
-## Reproduction
+### Reproduction
 
 1.
 2.
@@ -26,7 +26,7 @@
 - Manual:
 - Logs or data:
 
-## Handoff
+## Agent Handoff
 
 - Current hypothesis:
 - Files inspected:
