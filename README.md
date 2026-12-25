@@ -4,7 +4,7 @@ A local ticketing plugin for Codex and Claude Code. Keep work in Markdown alongs
 
 ## Install this checkout
 
-This local trial keeps the published 0.4.0 version. From this checkout on macOS or Linux, run the installer for the clients you use.
+On macOS or Linux, run the installer from this checkout for the clients you use.
 
 ```sh
 python3 install.py --codex --claude --dry-run
@@ -12,6 +12,10 @@ python3 install.py --codex --claude
 ```
 
 Use `--replace-marketplace` to switch an existing marketplace registration to this checkout. The installer backs up settings and verifies each selected plugin. Run without client flags for the CLI alone. The launcher in `~/.local/bin` uses this checkout, so keep it in place and add that directory to PATH. Rerun after changing the plugin, then restart Codex or run `/reload-plugins` in Claude Code.
+
+### Upgrading from 0.4.0
+
+Update all clients that write to the same tickets before using the new fields. Version 0.4.0 can discard validation details, handoffs and other metadata when it saves a ticket. Version 0.5.0 keeps schema 2. After updating the plugin, repeat project setup in each repository.
 
 ## Set up a project
 

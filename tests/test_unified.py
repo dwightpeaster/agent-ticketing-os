@@ -97,6 +97,9 @@ class Unified(unittest.TestCase):
         for name in ("AGENTS.md", "CLAUDE.md"):
             (self.root / name).write_text(custom)
         self.ctl("install")
+        upgraded = json.loads((self.d / "config.json").read_text())
+        self.assertEqual(upgraded["system_version"], "0.5.0")
+        self.assertEqual(upgraded["schema_version"], 2)
         self.ctl("doctor", "--repair")
         self.assertIn("status in Linear", self.ctl("context"))
         self.assertFalse((self.d / "REGISTRY.json").exists())
