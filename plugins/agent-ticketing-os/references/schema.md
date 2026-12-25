@@ -21,7 +21,7 @@ Required narrative sections are Context, Acceptance Criteria, Implementation Not
 
 ## Schema And Migration
 
-Configuration and registry files carry `schema_version`. Version 0.4.0 uses schema 2. The installer migrates supported schema-1 repositories after writing a backup under `.tickets/backups/`. Use `migrate --dry-run` to inspect an upgrade without changing files.
+Configuration and registry files carry `schema_version`. Version 0.5.0 continues to use schema 2. The installer migrates supported schema-1 repositories after writing a backup under `.tickets/backups/`. Use `migrate --dry-run` to inspect an upgrade without changing files.
 
 Unknown newer schemas must be refused rather than guessed at.
 
@@ -37,9 +37,9 @@ Unknown newer schemas must be refused rather than guessed at.
 
 Set `operating.managed_agent_instructions` to `false` when the repository owns its agent instructions. Install and uninstall leave both instruction files untouched. An enabled external-primary project without local tickets, an active sprint, a registry or a view manifest can stay board-free. The first local ticket or sprint starts normal view generation.
 
-## Local build extensions
+## Ticket metadata and recovery
 
-Ticket files can carry scope paths, rollback, external UUIDs, tracker observations, per-check evidence and a handoff checkpoint. The older 0.4.0 engine may drop these keys. Do not alternate writers during the trial.
+Ticket files can carry scope paths, rollback, external UUIDs, tracker observations, per-check evidence and a handoff checkpoint. The older 0.4.0 engine may drop these keys. Upgrade all clients that write to the same tickets.
 
 `.tickets/views.json` stores generated file fingerprints. `.tickets/operating.json` stores guide ownership. Generated registry entries omit detailed validation and checkpoint bodies. Git repositories cache parsed data in their common Git directory for advisory reads. Writes and health checks always read Markdown. Shared claims and ticket counters live in the common Git directory or, outside Git, in the ignored local coordination folder.
 

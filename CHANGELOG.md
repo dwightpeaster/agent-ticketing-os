@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0 — 2026-12-24
+
+### Added
+
+- Look up tickets by Linear key or UUID. Preview tracker differences with `reconcile`, then import issues or apply selected fields locally. The command never writes to Linear.
+- Use `recommend` to rank ready work by requirements, sprint, priority and dependencies. Use `--parallel` to find unclaimed tickets with distinct declared files.
+- Share claims and ticket numbers across Git worktrees. Independent clones still coordinate separately.
+- Save decisions, risk and the next action with `handoff`. Use `resume` to see what changed since the checkpoint.
+- Check a specific commit with `review --head` and flag changes outside the ticket’s declared files.
+- Install the CLI and either or both client plugins with `install.py`. Preview repository changes with `ticketctl install --dry-run` and restore damaged tickets with `recover`.
+
+### Changed
+
+- Validation records results per check and links evidence to acceptance criteria. Guarded closure checks for failures and stale evidence after source or requirement changes.
+- Upgrades preserve customized guides and repository-owned agent instructions. Tracker-only projects can stay board-free until they add a local ticket or sprint.
+- Use `context --brief` for a shorter session summary and `--local-views` during setup to keep new generated views out of Git.
+
+### Upgrade notes
+
+- Update every client that writes to the same tickets. Version 0.4.0 can drop new metadata when saving a ticket.
+- Run `ticketctl install` and `ticketctl doctor` in each project after updating. Version 0.5.0 keeps schema 2.
+
 ## 0.4.0 — 2026-08-27
 
 ### Changed
