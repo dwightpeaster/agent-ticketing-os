@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ENGINE = Path(__file__).resolve().parents[1] / "plugins/agent-ticketing-os/scripts/ticketctl.py"
+
+with patch.object(sys, "path", [str(ENGINE.parent), *sys.path]):
+    from agent_ticketing import cli, evidence
 
 
 class Unified(unittest.TestCase):
@@ -98,7 +104,7 @@ class Unified(unittest.TestCase):
             (self.root / name).write_text(custom)
         self.ctl("install")
         upgraded = json.loads((self.d / "config.json").read_text())
-        self.assertEqual(upgraded["system_version"], "0.5.0")
+        self.assertEqual(upgraded["system_version"], "0.5.1")
         self.assertEqual(upgraded["schema_version"], 2)
         self.ctl("doctor", "--repair")
         self.assertIn("status in Linear", self.ctl("context"))
@@ -170,6 +176,63 @@ class Unified(unittest.TestCase):
         self.ctl("edit", b, "--context", "TBD")
         self.assertIsNone(self.data("next"))
         self.ctl("doctor", ok=False)
+
+    def test_doctor_shares_one_lazy_source_scan_per_run(self):
+        self.git("init", "-q")
+        self.ctl("install")
+        a = self.ready()["id"]
+        b = self.ready(title="Retry API")["id"]
+        for ticket in (a, b):
+            self.ctl("move", ticket, "in_progress")
+            self.ctl("move", ticket, "review")
+
+        def doctor(expected_scans):
+            with (
+                patch.object(evidence, "source", wraps=evidence.source) as scan,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(cli.main(["--root", str(self.root), "doctor", "--json"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(scan.call_count, expected_scans)
+            return report["warnings"]
+
+        self.assertEqual(doctor(0), [])
+        self.ctl("validate", a, "--command", "api", "--result", "failed")
+        self.ctl("validate", b, "--command", "retry", "--result", "passed")
+        failure = f"{a}: failed check: api"
+        self.assertEqual(doctor(1), [failure])
+        (self.root / "source.py").write_text("print(42)")
+        self.ctl("validate", a, "--command", "current", "--result", "passed")
+        expected = [failure, f"{a}: stale validation: api", f"{b}: stale validation: retry"]
+        self.assertEqual(doctor(1), expected)
+        self.ctl("install", "--profile", "guarded")
+        self.assertEqual(self.data("doctor", ok=False)["errors"], expected)
+
+    def test_doctor_reports_concurrent_source_and_ticket_changes(self):
+        self.git("init", "-q")
+        self.ctl("install")
+        row = self.ready()
+        self.ctl("move", row["id"], "in_progress")
+        self.ctl("move", row["id"], "review")
+        app = self.root / "app.py"
+        app.write_text("print(1)")
+        self.ctl("validate", row["id"], "--result", "passed")
+        original = evidence.source
+
+        def check_change(path, message):
+            def scan(*args, **kwargs):
+                result = original(*args, **kwargs)
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write("\n")
+                return result
+
+            with patch.object(evidence, "source", scan), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(["--root", str(self.root), "doctor", "--json"]), 1)
+            self.assertIn(message, json.loads(out.getvalue())["error"])
+
+        check_change(app, "Source changed during doctor")
+        check_change(self.root / row["file"], "Ticket data changed during doctor")
 
     def test_failed_and_stale_checks_reopen(self):
         self.git("init", "-q")

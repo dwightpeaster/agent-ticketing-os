@@ -15,7 +15,7 @@ Use `--replace-marketplace` to switch an existing marketplace registration to th
 
 ### Upgrading from 0.4.0
 
-Update all clients that write to the same tickets before using the new fields. Version 0.4.0 can discard validation details, handoffs and other metadata when it saves a ticket. Version 0.5.0 keeps schema 2. After updating the plugin, repeat project setup in each repository.
+Update all clients that write to the same tickets before using the new fields. Version 0.4.0 can discard validation details, handoffs and other metadata when it saves a ticket. Version 0.5.1 keeps schema 2. After updating the plugin, repeat project setup in each repository.
 
 ## Set up a project
 

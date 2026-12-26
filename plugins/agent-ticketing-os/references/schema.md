@@ -21,7 +21,7 @@ Required narrative sections are Context, Acceptance Criteria, Implementation Not
 
 ## Schema And Migration
 
-Configuration and registry files carry `schema_version`. Version 0.5.0 continues to use schema 2. The installer migrates supported schema-1 repositories after writing a backup under `.tickets/backups/`. Use `migrate --dry-run` to inspect an upgrade without changing files.
+Configuration and registry files carry `schema_version`. Version 0.5.1 continues to use schema 2. The installer migrates supported schema-1 repositories after writing a backup under `.tickets/backups/`. Use `migrate --dry-run` to inspect an upgrade without changing files.
 
 Unknown newer schemas must be refused rather than guessed at.
 

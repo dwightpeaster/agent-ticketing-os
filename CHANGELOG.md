@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 — 2026-12-25
+
+### Fixed
+
+- `ticketctl doctor` hashes source files once per run when review evidence needs checking. It reports changes detected during the check so you can rerun it. ([#5](https://github.com/dwightpeaster/agent-ticketing-os/issues/5))
+
 ## 0.5.0 — 2026-12-24
 
 ### Added

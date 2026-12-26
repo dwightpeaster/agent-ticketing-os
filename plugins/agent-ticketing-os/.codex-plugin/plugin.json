@@ -1,6 +1,6 @@
 {
   "name": "agent-ticketing-os",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Local Markdown tickets, Linear reconciliation, validation and handoffs.",
   "author": {
     "name": "Dwight Peaster"

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+import stat
 import subprocess
 import time
 
+from . import index
 from .coordination import git
 from .util import now
 
@@ -46,18 +48,15 @@ def reset(ticket, reason):
         ticket["body"]["evidence"] += f"\n- {now()} [RESET] {reason}"
 
 
-def source(root):
-    """Fingerprint source content, excluding ticket churn and ignored build outputs."""
+def _source_files(root):
     if not (root / ".git").exists():
-        return {}
-    head = git(root, "rev-parse", "--verify", "HEAD")
+        return
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
         capture_output=True,
         check=True,
     )
-    digest = hashlib.sha256()
     for name in sorted(set(result.stdout.split(b"\0")) - {b""}):
         path = root / name.decode(errors="surrogateescape")
         if path.relative_to(root).parts[0] == ".tickets" or name in (
@@ -66,11 +65,41 @@ def source(root):
             b"docs/tickets/COMPLETED.md",
         ):
             continue
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            info = None
+        yield name, path, info
+
+
+def _signature(info):
+    return [info.st_mode, *index.signature(info)] if info else None
+
+
+def source_changed(root, signatures):
+    """Check membership and metadata without reading file contents again."""
+    count = 0
+    for name, _, info in _source_files(root):
+        if name not in signatures or signatures[name] != _signature(info):
+            return True
+        count += 1
+    return count != len(signatures)
+
+
+def source(root, *, signatures=None):
+    """Fingerprint source content, excluding ticket churn and ignored build outputs."""
+    if not (root / ".git").exists():
+        return {}
+    head = git(root, "rev-parse", "--verify", "HEAD")
+    digest = hashlib.sha256()
+    for name, path, info in _source_files(root):
+        if signatures is not None:
+            signatures[name] = _signature(info)
         digest.update(name + b"\0")
-        if path.is_symlink():
+        if info and stat.S_ISLNK(info.st_mode):
             digest.update(str(path.readlink()).encode())
-        elif path.is_file():
-            digest.update(str(path.stat().st_mode & 0o111).encode())
+        elif info and stat.S_ISREG(info.st_mode):
+            digest.update(str(info.st_mode & 0o111).encode())
             with path.open("rb") as f:
                 for chunk in iter(lambda: f.read(262144), b""):
                     digest.update(chunk)
@@ -80,11 +109,15 @@ def source(root):
 
 
 def stale(ticket, root):
-    checks = [row for row in current(ticket).values() if row.get("source")]
-    if not checks:
+    return stale_checks(current(ticket), lambda: source(root))
+
+
+def stale_checks(checks, get_source):
+    recorded = [row for row in checks.values() if row.get("source")]
+    if not recorded:
         return []
-    fingerprint = source(root).get("source")
-    return [c["command"] for c in checks if c["source"] != fingerprint]
+    fingerprint = get_source().get("source")
+    return [c["command"] for c in recorded if c["source"] != fingerprint]
 
 
 def execute(root, argv, timeout):
