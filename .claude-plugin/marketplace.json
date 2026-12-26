@@ -9,7 +9,7 @@
       "name": "agent-ticketing-os",
       "source": "./plugins/agent-ticketing-os",
       "description": "Local Markdown tickets, Linear reconciliation, validation and handoffs.",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "displayName": "Agent Ticketing OS",
       "repository": "https://github.com/dwightpeaster/agent-ticketing-os",
       "license": "MIT",

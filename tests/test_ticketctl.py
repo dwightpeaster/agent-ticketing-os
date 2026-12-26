@@ -49,7 +49,7 @@ class TicketCtlTest(unittest.TestCase):
             config = self.load_json(repo, ".tickets/config.json")
             registry = self.load_json(repo, ".tickets/REGISTRY.json")
             self.assertEqual(config["schema_version"], 2)
-            self.assertEqual(config["system_version"], "0.5.0")
+            self.assertEqual(config["system_version"], "0.5.1")
             self.assertEqual(config["workflow"]["policy"], "standard")
             self.assertEqual(config["ticketing"]["default_status"], "inbox")
             self.assertEqual(config["trackers"], {})
@@ -588,9 +588,9 @@ Manually improved legacy context.
         codex_manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
         claude_manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
         marketplace = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual(codex_manifest["version"], "0.5.0")
-        self.assertEqual(claude_manifest["version"], "0.5.0")
-        self.assertEqual(marketplace["plugins"][0]["version"], "0.5.0")
+        self.assertEqual(codex_manifest["version"], "0.5.1")
+        self.assertEqual(claude_manifest["version"], "0.5.1")
+        self.assertEqual(marketplace["plugins"][0]["version"], "0.5.1")
         self.assertIn("$agent-ticketing-os", codex_manifest["interface"]["defaultPrompt"])
 
     def test_skill_activation_cases_and_context_budgets(self) -> None:

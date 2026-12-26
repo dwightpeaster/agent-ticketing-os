@@ -154,18 +154,9 @@ class TicketStore:
             raise StoreError(f"Refusing symbolic-link ticket files: {names}")
         return [path for path in candidates if path.is_file()]
 
-    def load_tickets(self) -> list[dict[str, Any]]:
-        if self._tickets is not None:
-            return self._tickets
-        tickets: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        errors: list[str] = []
-        from .model import parse_text
-
-        cache = index.read_cache(self) if self.advisory else {}
+    def _ticket_entries(self) -> Iterator[os.DirEntry[str]]:
         if not self.ticket_directory.exists():
-            self._tickets = []
-            return self._tickets
+            return
         self._ensure_local_directory(self.ticket_directory, ".tickets/tickets")
         with os.scandir(self.ticket_directory) as items:
             entries = sorted(
@@ -176,6 +167,22 @@ class TicketStore:
                 raise StoreError(f"Refusing symbolic-link ticket files: {entry.name}")
             if not entry.is_file():
                 continue
+            yield entry
+
+    def tickets_changed(self, tickets: list[dict[str, Any]]) -> bool:
+        expected = {ticket["_path"].name: ticket["_signature"] for ticket in tickets}
+        return expected != {entry.name: index.signature(entry.stat()) for entry in self._ticket_entries()}
+
+    def load_tickets(self) -> list[dict[str, Any]]:
+        if self._tickets is not None:
+            return self._tickets
+        tickets: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        errors: list[str] = []
+        from .model import parse_text
+
+        cache = index.read_cache(self) if self.advisory else {}
+        for entry in self._ticket_entries():
             path = self.ticket_directory / entry.name
             try:
                 stat = entry.stat()

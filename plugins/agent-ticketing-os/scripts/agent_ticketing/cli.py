@@ -828,6 +828,16 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     sprint = load_json(_sprint_path(store), {})
     known = {t["id"] for t in tickets}
     errors.extend(f"Unknown sprint ticket {tid}" for tid in sprint.get("tickets", []) if tid not in known)
+
+    fingerprint = None
+    signatures = {}
+
+    def current_source():
+        nonlocal fingerprint
+        if fingerprint is None:
+            fingerprint = evidence.source(store.root, signatures=signatures)
+        return fingerprint
+
     warnings: list[str] = []
     for ticket in tickets:
         if ticket["status"] in {"ready", "in_progress", "review"}:
@@ -835,12 +845,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             if ticket["status"] != "ready":
                 problems.extend(f"waiting on {key}" for key in _unresolved_dependencies(ticket, by_id))
             if ticket["status"] == "review":
+                checks = evidence.current(ticket)
                 problems.extend(
                     f"failed check: {key}"
-                    for key, c in evidence.current(ticket).items()
+                    for key, c in checks.items()
                     if c["result"] == "failed"
                 )
-                problems.extend(f"stale validation: {key}" for key in evidence.stale(ticket, store.root))
+                problems.extend(
+                    f"stale validation: {key}" for key in evidence.stale_checks(checks, current_source)
+                )
             target = errors if _policy(config) == "guarded" else warnings
             target.extend(f"{ticket['id']}: {problem}" for problem in problems)
         if ticket["status"] == "done":
@@ -855,6 +868,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     ]
     if needs_views and (not store.registry_path.is_file() or registry.get("tickets") != expected_registry):
         errors.append("REGISTRY.json is stale; run render")
+    if fingerprint is not None:
+        if evidence.source_changed(store.root, signatures):
+            raise StoreError("Source changed during doctor. Rerun doctor.")
+        if (
+            store.tickets_changed(tickets)
+            or store.load_config() != config
+            or load_json(_sprint_path(store), {}) != sprint
+        ):
+            raise StoreError("Ticket data changed during doctor. Rerun doctor.")
     data = {"schema_version": config.get("schema_version"), "tickets": len(tickets), "errors": errors, "warnings": warnings}
     if args.repair and args.dry_run:
         data["would_repair"] = [e for e in errors if "stale" in e and "validation" not in e]
